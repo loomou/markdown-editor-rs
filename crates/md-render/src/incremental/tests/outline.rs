@@ -46,6 +46,11 @@ fn heading_at_or_above_picks_the_last_heading_past_the_line() {
             Some(h),
             "heading {i} must be picked at its own top edge"
         );
+        assert_eq!(
+            engine.heading_at_or_above(&doc, &hs, y.next_down()),
+            Some(h),
+            "a one-ULP anchor rounding difference must not select the previous heading"
+        );
         let prev = (i > 0).then(|| hs[i - 1]);
         assert_eq!(
             engine.heading_at_or_above(&doc, &hs, y - 0.5),
@@ -194,4 +199,72 @@ fn demoted_offscreen_heading_keeps_its_pickable_top() {
         None,
         "there must be no heading before it"
     );
+}
+
+#[test]
+fn grouped_heading_lookup_survives_edits_resize_and_remote_jumps() {
+    use md_core::document::{Caret, Command, Sel, apply};
+    let mut source = String::new();
+    for index in 0..1400 {
+        let _ = writeln!(
+            source,
+            "## heading {index}\n\nparagraph text **bold**\n\n> quote\n\n- item\n"
+        );
+    }
+    let mut doc = loaded(&source);
+    let hs = headings(&doc);
+    let measure = CountingMeasure {
+        calls: Cell::new(0),
+    };
+    let solver = FallbackSolver;
+    let mut engine = IncrementalEngine::with_window(
+        &doc,
+        BoxLayoutEnvironment::default(),
+        estimator(),
+        dummy_layout(),
+        0.0,
+        1800.0,
+    );
+    engine.assemble_with_doc(&doc, ScrollAnchor::top(), 600.0, &measure, &solver);
+    let head = hs[hs.len() / 100];
+    engine.ensure_composed_block(&doc, head, &measure, &solver);
+    apply(
+        &mut doc,
+        Sel::collapsed(Caret {
+            block: head,
+            offset: 0,
+        }),
+        Command::Insert {
+            text: "edited text ".repeat(30),
+        },
+    );
+    let changes = doc.take_changes();
+    engine.apply_changes(&doc, &changes);
+    assert_eq!(engine.viewport_width(), 800.0);
+    engine.set_viewport_width(460.0);
+    engine.sync_block_edit_retain_y(&doc, head, 0.0, &measure, &solver);
+    for target in [hs[hs.len() / 2], hs[hs.len() * 99 / 100]] {
+        engine.ensure_composed_block(&doc, target, &measure, &solver);
+        engine.sync_block_edit_retain_y(&doc, target, 0.0, &measure, &solver);
+        let y = engine.content_top(target).unwrap();
+        let anchor = engine.anchor_at_y(y, &measure, &solver);
+        engine.assemble_with_doc(&doc, anchor, 600.0, &measure, &solver);
+        let y = engine.content_top(target).unwrap();
+        let missing: Vec<_> = hs
+            .iter()
+            .copied()
+            .filter(|b| {
+                engine
+                    .heading_at_or_above(&doc, &[*b], engine.total_height() + 1.0)
+                    .is_none()
+            })
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "missing {} headings: {:?}",
+            missing.len(),
+            &missing[..missing.len().min(15)]
+        );
+        assert_eq!(engine.heading_at_or_above(&doc, &hs, y), Some(target));
+    }
 }

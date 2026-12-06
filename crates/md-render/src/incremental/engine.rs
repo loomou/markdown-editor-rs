@@ -138,6 +138,8 @@ impl IncrementalEngine {
 
         let env_w = env.viewport_width;
         let aux_ms = t_aux.elapsed();
+        md_layout::hot_path::record_time("compose", compose_ms);
+        md_layout::hot_path::record_time("engine_aux", aux_ms);
         let t_flat = std::time::Instant::now();
         let spine = FlowSpine::flatten(&tree, env_w, &|id, avail| {
             HeightState::Estimated(if tree.nodes().get(&id).is_some() {
@@ -152,6 +154,7 @@ impl IncrementalEngine {
         } else {
             tree.intern().len()
         };
+        md_layout::hot_path::record_time("flatten", t_flat.elapsed());
         crate::cold_trace::log(&format!(
             "cold engine compose={:.1}ms aux={:.1}ms flatten={:.1}ms nodes={} intern={} spine={} islands={}",
             compose_ms.as_secs_f64() * 1000.0,
@@ -300,6 +303,34 @@ impl IncrementalEngine {
         &self.layout
     }
 
+    /// Keep the document projection and height index when only text wrapping
+    /// changes. Old heights become estimates and visible geometry is solved again.
+    pub fn invalidate_text_layout(&mut self) {
+        self.viewport_params_gen += 1;
+        self.store.set_viewport_epoch(self.viewport_params_gen);
+        self.spine.invalidate_layout_epoch();
+    }
+
+    pub fn retheme(&mut self, doc: &Document, estimator: Estimator, layout: LayoutTheme) {
+        let started = std::time::Instant::now();
+        let tree = Rc::make_mut(&mut self.tree);
+        md_layout::hot_path::record_time("tree_copy", started.elapsed());
+        md_layout::compose::retheme(tree, doc, &layout, estimator.leaf_metrics());
+        self.layout = layout;
+        self.estimator = estimator;
+        self.store.clear();
+        self.clear_table_cons();
+        self.viewport_params_gen += 1;
+        self.store.set_viewport_epoch(self.viewport_params_gen);
+        md_layout::hot_path::record_time("restyle", started.elapsed());
+        let started = std::time::Instant::now();
+        let tree = &self.tree;
+        self.spine.retheme(tree, &|id, avail| {
+            HeightState::Estimated(estimator.estimate(tree, id, avail))
+        });
+        md_layout::hot_path::record_time("reindex", started.elapsed());
+    }
+
     pub fn viewport_width(&self) -> Px {
         self.env.viewport_width
     }
@@ -348,19 +379,25 @@ impl IncrementalEngine {
         heading_blocks: &[BlockId],
         top: Px,
     ) -> Option<BlockId> {
-        let at_or_above =
-            |block: &BlockId| self.block_flow_top(doc, *block).is_some_and(|y| y <= top);
+        // Anchor resolution and prefix sums can reach the same large document
+        // coordinate through different floating-point additions.
+        let tolerance = top.abs().max(1.0) * f64::EPSILON * 8.0;
+        let at_or_above = |block: &BlockId| {
+            self.block_flow_top(doc, *block)
+                .is_some_and(|y| y <= top + tolerance)
+        };
         let ix = heading_blocks.partition_point(at_or_above);
         (ix > 0).then(|| heading_blocks[ix - 1])
     }
 
     fn block_flow_top(&self, doc: &Document, block: BlockId) -> Option<Px> {
-        if let Some(y) = self.spine_top(LayoutBoxId::frame(block)) {
+        let top = |id| self.spine_top(id).or_else(|| self.spine.deferred_top(id));
+        if let Some(y) = top(LayoutBoxId::frame(block)) {
             return Some(y);
         }
         let mut node = doc.live_id(block)?;
         while let Some(parent) = doc.arena.get(node).and_then(|n| n.parent) {
-            if let Some(y) = self.spine_top(LayoutBoxId::frame(parent.index)) {
+            if let Some(y) = top(LayoutBoxId::frame(parent.index)) {
                 return Some(y);
             }
             node = parent;

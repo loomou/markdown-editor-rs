@@ -4,14 +4,13 @@ use super::flow_policy::{apply_quote_alert_lead, flow_top_margin, nested_list_ma
 use super::theme::LayoutTheme;
 use crate::box_tree::{
     BoxChildren, BoxIntern, BoxNode, BoxStore, BoxStyleStore, BoxTree, DeferredBox, LayoutBoxId,
-    LazyEstimator, LeafMetrics, TypeSlot,
+    LazyEstimator, LeafMetrics, TextWidths, TypeSlot,
 };
 use crate::style::BoxLayoutStyle;
 use md_core::Px;
 use md_core::block::BlockKind;
 use md_core::document::Document;
 use md_core::document::NodeId;
-use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ComposeWindow {
@@ -21,7 +20,13 @@ pub struct ComposeWindow {
 }
 
 impl LeafMetrics {
-    fn text_height(self, theme: &LayoutTheme, text: &str, kind: BlockKind, avail: Px) -> Px {
+    pub(super) fn text_height(
+        self,
+        theme: &LayoutTheme,
+        text_width: Px,
+        kind: BlockKind,
+        avail: Px,
+    ) -> Px {
         let style = theme.style_for(kind);
         if kind == BlockKind::Mermaid {
             return self.mermaid_max_height
@@ -30,7 +35,6 @@ impl LeafMetrics {
         }
         if kind == BlockKind::Image {
             let inner = (avail - style.inline_border_padding()).max(1.0);
-            let text_width = crate::box_tree::estimated_text_width(self.em_width, text);
             let cap_rows = if text_width == 0.0 {
                 0.0
             } else {
@@ -47,7 +51,6 @@ impl LeafMetrics {
                 + style.bottom_border_padding();
         }
         let inner = (avail - style.inline_border_padding()).max(1.0);
-        let text_width = crate::box_tree::estimated_text_width(self.em_width, text);
         let est_rows = if text_width == 0.0 {
             1.0
         } else {
@@ -73,8 +76,16 @@ impl LeafMetrics {
         id: NodeId,
         kind: BlockKind,
         avail: Px,
+        widths: Option<&TextWidths>,
     ) -> Px {
-        self.text_height(theme, doc.display(id), kind, avail)
+        let width = if matches!(kind, BlockKind::Mermaid | BlockKind::Math) {
+            0.0
+        } else if let Some(widths) = widths {
+            f64::from(widths.get(doc, id)) * 0.5 * self.em_width
+        } else {
+            crate::box_tree::estimated_text_width(self.em_width, doc.display(id))
+        };
+        self.text_height(theme, width, kind, avail)
     }
 
     fn edit_state_height(
@@ -84,15 +95,17 @@ impl LeafMetrics {
         id: NodeId,
         kind: BlockKind,
         avail: Px,
+        widths: Option<&TextWidths>,
     ) -> Px {
         let source_text: &str = if kind.supports_block_edit() {
             doc.block_source(id)
         } else {
             doc.display(id)
         };
-        let frame = self.text_height(theme, source_text, kind, avail);
+        let width = crate::box_tree::estimated_text_width(self.em_width, source_text);
+        let frame = self.text_height(theme, width, kind, avail);
         let gap = theme.style_for(BlockKind::CodeBlock).margin.top;
-        let preview = self.leaf_height(theme, doc, id, kind, avail);
+        let preview = self.leaf_height(theme, doc, id, kind, avail, widths);
         frame + gap + preview
     }
 }
@@ -106,8 +119,8 @@ pub fn compose_window(
     let mut nodes = BoxStore::default();
     let mut intern = BoxIntern::default();
     let mut styles = BoxStyleStore::default();
-    let mut deferred = HashMap::new();
-    let mut heights = HashMap::new();
+    let mut deferred = crate::box_tree::DeferredStore::default();
+    let widths = std::rc::Rc::new(TextWidths::new(doc));
     let root = emit_root_windowed(
         doc,
         theme,
@@ -117,7 +130,7 @@ pub fn compose_window(
         &mut styles,
         &mut intern,
         &mut deferred,
-        &mut heights,
+        Some(&widths),
     );
     BoxTree {
         nodes,
@@ -127,7 +140,10 @@ pub fn compose_window(
         deferred,
         lazy: Some(LazyEstimator {
             metrics: *metrics,
+            revision: doc.revision(),
+            block_edit: doc.block_edit(),
             viewport: std::cell::Cell::new(window.avail_width),
+            text_widths: widths,
         }),
     }
 }
@@ -205,8 +221,8 @@ fn emit_root_windowed(
     nodes: &mut BoxStore,
     styles: &mut BoxStyleStore,
     intern: &mut BoxIntern,
-    deferred: &mut HashMap<LayoutBoxId, DeferredBox>,
-    heights: &mut HashMap<NodeId, Px>,
+    deferred: &mut crate::box_tree::DeferredStore,
+    widths: Option<&TextWidths>,
 ) -> LayoutBoxId {
     let node = doc.arena.get(doc.root).expect("live root");
     if node.content_revision == 0 || node.structure_revision == 0 {
@@ -222,12 +238,55 @@ fn emit_root_windowed(
     let mut child_ids: Vec<LayoutBoxId> = Vec::with_capacity(kids.len());
     let mut y = pad_top;
     let mut prev_mb: Option<Px> = None;
-    for c in kids {
+    let mut scratch = HeightScratch::default();
+    let child_count = kids.len();
+    let mut previous_paragraph = None;
+    for (index, c) in kids.into_iter().enumerate() {
         let cn = doc.arena.get(c).expect("live child");
         let cid = LayoutBoxId::for_kind(cn.kind, c.index);
-        let mt = node_margin_top(theme, doc, c, cn.kind);
-        let mb = theme.style_for(cn.kind).margin.bottom;
-        let h = subtree_height(doc, theme, metrics, c, child_avail, heights);
+        let paragraph = if cn.kind == BlockKind::Paragraph {
+            widths.and_then(|w| super::retheme::paragraph_estimate(doc, c, w))
+        } else {
+            None
+        };
+        let (mt, mb, h) = if let Some(key) = paragraph {
+            if let Some((previous, values)) = previous_paragraph
+                && previous == key
+            {
+                values
+            } else {
+                use crate::box_tree::ParagraphLead;
+                let style = theme.style_for(BlockKind::Paragraph);
+                let top = match key.lead {
+                    ParagraphLead::Document if theme.doc_lead_zero => 0.0,
+                    ParagraphLead::Heading => theme.paragraph_lead_top,
+                    _ => style.margin.top,
+                };
+                let height = metrics.text_height(
+                    theme,
+                    f64::from(key.width) * 0.5 * metrics.em_width,
+                    cn.kind,
+                    child_avail,
+                );
+                let values = (top, style.margin.bottom, height);
+                previous_paragraph = Some((key, values));
+                values
+            }
+        } else {
+            (
+                node_margin_top(theme, doc, c, cn.kind),
+                theme.style_for(cn.kind).margin.bottom,
+                subtree_height_with_scratch(
+                    doc,
+                    theme,
+                    metrics,
+                    c,
+                    child_avail,
+                    widths,
+                    &mut scratch,
+                ),
+            )
+        };
         let gap = match prev_mb {
             None => mt,
             Some(prev) => prev + parent_gap + mt,
@@ -243,15 +302,22 @@ fn emit_root_windowed(
                 child_ids.push(p);
             }
         } else {
-            deferred.insert(
-                cid,
-                DeferredBox {
-                    parent: Some(box_id),
-                    height: h,
-                    margin_top: mt,
-                    margin_bottom: mb,
-                },
-            );
+            // Reserve the remaining root slots once when the initial viewport
+            // ends. A fully composed document allocates no deferred table.
+            if deferred.is_empty() && window.top == 0.0 && start >= window.bottom {
+                deferred.reserve(child_count - index);
+            }
+            let value = DeferredBox {
+                parent: Some(box_id),
+                height: h,
+                margin_top: mt,
+                margin_bottom: mb,
+            };
+            if let Some(key) = paragraph {
+                deferred.insert_paragraph(cid, key, value);
+            } else {
+                deferred.insert(cid, value);
+            }
             child_ids.push(cid);
         }
         y = end;
@@ -296,24 +362,66 @@ pub(super) fn subtree_height(
     metrics: &LeafMetrics,
     id: NodeId,
     avail: Px,
-    cache: &mut HashMap<NodeId, Px>,
 ) -> Px {
-    if let Some(h) = cache.get(&id) {
-        return *h;
-    }
-    struct Frame {
-        id: NodeId,
-        avail: Px,
-        acc: Px,
-        prev_mb: Option<Px>,
-        gap: Px,
-        host: Option<usize>,
-        reported: bool,
+    subtree_height_with_widths(doc, theme, metrics, id, avail, None)
+}
+
+// Shared by sibling estimates; never retained by the tree or an edit.
+#[derive(Default)]
+pub(super) struct HeightScratch {
+    stack: Vec<EstimateFrame>,
+}
+
+struct EstimateFrame {
+    id: NodeId,
+    avail: Px,
+    acc: Px,
+    prev_mb: Option<Px>,
+    gap: Px,
+    host: Option<usize>,
+    reported: bool,
+}
+
+pub(super) fn subtree_height_with_widths(
+    doc: &Document,
+    theme: &LayoutTheme,
+    metrics: &LeafMetrics,
+    id: NodeId,
+    avail: Px,
+    widths: Option<&TextWidths>,
+) -> Px {
+    subtree_height_with_scratch(
+        doc,
+        theme,
+        metrics,
+        id,
+        avail,
+        widths,
+        &mut HeightScratch::default(),
+    )
+}
+
+pub(super) fn subtree_height_with_scratch(
+    doc: &Document,
+    theme: &LayoutTheme,
+    metrics: &LeafMetrics,
+    id: NodeId,
+    avail: Px,
+    widths: Option<&TextWidths>,
+    scratch: &mut HeightScratch,
+) -> Px {
+    let node = doc.arena.get(id).expect("live node");
+    if !node.kind.is_vertical_container() {
+        return if wants_preview(doc, id) {
+            metrics.edit_state_height(theme, doc, id, node.kind, avail, widths)
+        } else {
+            metrics.leaf_height(theme, doc, id, node.kind, avail, widths)
+        };
     }
     fn report(
         doc: &Document,
         theme: &LayoutTheme,
-        stack: &mut [Frame],
+        stack: &mut [EstimateFrame],
         host: Option<usize>,
         id: NodeId,
         h: Px,
@@ -342,7 +450,9 @@ pub(super) fn subtree_height(
         f.acc += spacing + h;
         f.prev_mb = Some(mb);
     }
-    let mut stack: Vec<Frame> = vec![Frame {
+    let stack = &mut scratch.stack;
+    debug_assert!(stack.is_empty());
+    stack.push(EstimateFrame {
         id,
         avail,
         acc: 0.0,
@@ -350,42 +460,35 @@ pub(super) fn subtree_height(
         gap: 0.0,
         host: None,
         reported: false,
-    }];
+    });
     let mut result: Px = 0.0;
     while let Some(frame) = stack.pop() {
         if frame.reported {
             let h = frame.acc + frame.prev_mb.unwrap_or(0.0);
-            cache.insert(frame.id, h);
-            report(doc, theme, &mut stack, frame.host, frame.id, h, &mut result);
-            continue;
-        }
-        if let Some(&h) = cache.get(&frame.id) {
-            report(doc, theme, &mut stack, frame.host, frame.id, h, &mut result);
+            report(doc, theme, stack, frame.host, frame.id, h, &mut result);
             continue;
         }
         let node = doc.arena.get(frame.id).expect("live node");
         if !node.kind.is_vertical_container() {
             let h = if wants_preview(doc, frame.id) {
-                metrics.edit_state_height(theme, doc, frame.id, node.kind, frame.avail)
+                metrics.edit_state_height(theme, doc, frame.id, node.kind, frame.avail, widths)
             } else {
-                metrics.leaf_height(theme, doc, frame.id, node.kind, frame.avail)
+                metrics.leaf_height(theme, doc, frame.id, node.kind, frame.avail, widths)
             };
-            cache.insert(frame.id, h);
-            report(doc, theme, &mut stack, frame.host, frame.id, h, &mut result);
+            report(doc, theme, stack, frame.host, frame.id, h, &mut result);
             continue;
         }
         let style = container_style(theme, doc, frame.id, node.kind);
         let child_avail = (frame.avail - style.inline_border_padding()).max(0.0);
         let gap = container_gap(theme, doc, frame.id, node.kind);
-        let kids: Vec<NodeId> = doc.arena.children(frame.id).collect();
-        if kids.is_empty() {
+        let mut child = node.last_child;
+        if child.is_none() {
             let h = style.top_border_padding() + style.bottom_border_padding();
-            cache.insert(frame.id, h);
-            report(doc, theme, &mut stack, frame.host, frame.id, h, &mut result);
+            report(doc, theme, stack, frame.host, frame.id, h, &mut result);
             continue;
         }
         let host = stack.len();
-        stack.push(Frame {
+        stack.push(EstimateFrame {
             id: frame.id,
             avail: frame.avail,
             acc: style.top_border_padding() + style.bottom_border_padding(),
@@ -394,8 +497,11 @@ pub(super) fn subtree_height(
             host: frame.host,
             reported: true,
         });
-        for c in kids.into_iter().rev() {
-            stack.push(Frame {
+        // Push siblings in reverse document order without allocating a
+        // temporary child list for every offscreen container.
+        while let Some(c) = child {
+            child = doc.arena.get(c).expect("live child").prev_sibling;
+            stack.push(EstimateFrame {
                 id: c,
                 avail: child_avail,
                 acc: 0.0,
@@ -438,7 +544,12 @@ fn container_gap(theme: &LayoutTheme, doc: &Document, id: NodeId, kind: BlockKin
     }
 }
 
-fn node_margin_top(theme: &LayoutTheme, doc: &Document, id: NodeId, kind: BlockKind) -> Px {
+pub(super) fn node_margin_top(
+    theme: &LayoutTheme,
+    doc: &Document,
+    id: NodeId,
+    kind: BlockKind,
+) -> Px {
     if kind == BlockKind::List
         && let Some(top) = nested_list_margin_top(theme, doc, id)
     {

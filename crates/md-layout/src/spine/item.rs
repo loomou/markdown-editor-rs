@@ -24,6 +24,7 @@ pub enum FlowItemKind {
     Gap,
     Content { box_id: LayoutBoxId },
     Collapsed { box_id: LayoutBoxId },
+    DeferredRange { first: LayoutBoxId },
     ContainerClose { box_id: LayoutBoxId },
 }
 

@@ -1,5 +1,7 @@
 mod block_edit;
+mod estimate;
 mod flow_policy;
+mod retheme;
 mod sync;
 mod theme;
 mod window;
@@ -9,6 +11,7 @@ mod tests;
 
 pub use crate::box_tree::LeafMetrics;
 pub use block_edit::{PreviewSplice, sync_block_edit};
+pub use retheme::retheme;
 pub use sync::{defer_composed, deferred_ancestor_of, patch_text, sync_layout};
 pub use theme::{FlowMetrics, LayoutTheme, ListMetrics};
 pub use window::{ComposeWindow, compose_into, compose_window};
@@ -47,7 +50,7 @@ pub fn compose(doc: &Document, theme: &LayoutTheme) -> BoxTree {
         intern,
         styles,
         root,
-        deferred: std::collections::HashMap::new(),
+        deferred: Default::default(),
         lazy: None,
     }
 }

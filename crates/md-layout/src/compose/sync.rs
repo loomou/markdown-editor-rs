@@ -12,7 +12,6 @@ use md_core::block::BlockKind;
 use md_core::document::Document;
 use md_core::document::NodeId;
 use md_core::document::{ChangeSet, DocChange};
-use std::collections::HashMap;
 
 pub fn patch_text(tree: &mut BoxTree, doc: &Document, theme: &LayoutTheme, id: NodeId) {
     let kind = doc
@@ -78,7 +77,7 @@ fn refresh_deferred_estimate(
         return false;
     };
     let avail = tree.content_width(parent, lazy.viewport.get());
-    let h = subtree_height(doc, theme, &lazy.metrics, root, avail, &mut HashMap::new());
+    let h = subtree_height(doc, theme, &lazy.metrics, root, avail);
     tree.deferred
         .get_mut(&deferred_box)
         .expect("deferred_ancestor_of confirmed the entry")
@@ -98,6 +97,12 @@ pub fn sync_layout(
     if changes.is_replace() {
         *tree = compose(doc, theme);
         return true;
+    }
+    if let Some(lazy) = tree.lazy.as_mut() {
+        if lazy.revision != changes.before_revision && lazy.revision != doc.revision() {
+            tree.deferred.detach_summaries();
+        }
+        lazy.revision = changes.after_revision;
     }
     if !changes.is_structural() {
         for c in &changes.changes {
@@ -130,6 +135,9 @@ fn patch_attrs(tree: &mut BoxTree, doc: &Document, id: NodeId, theme: &LayoutThe
     let Some(node) = doc.arena.get(id) else {
         return;
     };
+    if let Some(next) = node.next_sibling {
+        let _ = tree.deferred.get_mut(&LayoutBoxId::frame(next.index));
+    }
     let extra = node.extra;
     let kind = node.kind;
     let box_id = LayoutBoxId::for_kind(kind, id.index);

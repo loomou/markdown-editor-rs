@@ -122,9 +122,10 @@ impl IncrementalEngine {
         let protect_hi = top + viewport_h + pad;
         let keep = (!keep_item.is_none()).then_some(keep_item);
         let pins: Vec<LayoutBoxId> = self.pins.iter().copied().collect();
-        let tree = Rc::clone(&self.tree);
+        // The returned IDs are owned. Holding another Rc through the mutation
+        // loop would force a full BoxTree clone even without a published frame.
         let ids = self.spine.next_release_targets(
-            &tree,
+            &self.tree,
             protect_lo,
             protect_hi,
             keep,

@@ -9,10 +9,9 @@ use md_core::Px;
 use md_core::block::BlockKind;
 use md_core::document::LeafSnapshot;
 use md_core::inline::InlineRun;
-use std::collections::HashMap;
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DeferredBox {
     pub parent: Option<LayoutBoxId>,
     pub height: Px,
@@ -23,7 +22,10 @@ pub struct DeferredBox {
 #[derive(Clone, Debug)]
 pub struct LazyEstimator {
     pub(crate) metrics: LeafMetrics,
+    pub(crate) revision: u64,
+    pub(crate) block_edit: Option<md_core::block::BlockId>,
     pub(crate) viewport: std::cell::Cell<Px>,
+    pub(crate) text_widths: std::rc::Rc<super::TextWidths>,
 }
 
 #[derive(Clone, Debug)]
@@ -32,7 +34,7 @@ pub struct BoxTree {
     pub(crate) intern: BoxIntern,
     pub(crate) styles: BoxStyleStore,
     pub(crate) root: LayoutBoxId,
-    pub(crate) deferred: HashMap<LayoutBoxId, DeferredBox>,
+    pub(crate) deferred: super::DeferredStore,
     pub(crate) lazy: Option<LazyEstimator>,
 }
 

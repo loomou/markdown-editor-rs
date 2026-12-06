@@ -32,7 +32,13 @@ impl FlowSpine {
     ) -> Self {
         crate::hot_path::add_flow_lower();
         let mut tmp = Self::blank();
-        let cap = if collapse_nested {
+        let cap = if collapse_nested && tree.deferred_len() >= super::deferred::RANGE_THRESHOLD {
+            tree.nodes.len().saturating_add(
+                tree.deferred_len()
+                    .div_ceil(super::deferred::RANGE_CAPACITY)
+                    * 3,
+            )
+        } else if collapse_nested {
             tree.nodes.len().saturating_add(tree.deferred_len())
         } else {
             tree.nodes
@@ -50,6 +56,8 @@ impl FlowSpine {
             &mut items,
         );
         let mut spine = Self::from_items(items);
+        spine.deferred_ranges = tmp.deferred_ranges;
+        spine.deferred_range_of = tmp.deferred_range_of;
         spine.viewport_width = viewport_width;
         spine
     }
@@ -62,6 +70,8 @@ impl FlowSpine {
             open_of: BTreeMap::new(),
             close_of: BTreeMap::new(),
             collapsed_of: BTreeMap::new(),
+            deferred_ranges: Default::default(),
+            deferred_range_of: Vec::new(),
             estimated_count: 0,
             content_count: 0,
             exact_content_in_epoch: 0,
@@ -114,7 +124,7 @@ impl FlowSpine {
                         noncontent_estimated += 1;
                     }
                 }
-                FlowItemKind::Gap => {
+                FlowItemKind::Gap | FlowItemKind::DeferredRange { .. } => {
                     if !item.height.is_exact() {
                         noncontent_estimated += 1;
                     }
@@ -137,6 +147,8 @@ impl FlowSpine {
             open_of,
             close_of,
             collapsed_of,
+            deferred_ranges: Default::default(),
+            deferred_range_of: Vec::new(),
             estimated_count,
             content_count,
             exact_content_in_epoch,

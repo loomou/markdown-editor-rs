@@ -10,6 +10,7 @@ use md_layout::spine::FlowItemKind;
 use md_layout::style::BoxLayoutEnvironment;
 use std::cell::Cell;
 use std::fmt::Write;
+use std::rc::Rc;
 
 fn n_paras(n: usize) -> md_core::document::Document {
     let mut md = String::new();
@@ -17,6 +18,107 @@ fn n_paras(n: usize) -> md_core::document::Document {
         let _ = writeln!(md, "paragraph {i} {}\n", "word ".repeat(8));
     }
     load_markdown(&md, editor_options())
+}
+
+#[test]
+fn grouped_ranges_support_remote_edits_jumps_and_resize() {
+    use md_core::document::{Caret, Command, Sel, apply};
+    let mut doc = n_paras(2400);
+    let env = BoxLayoutEnvironment::default();
+    let mut engine =
+        IncrementalEngine::with_window(&doc, env, estimator(), dummy_layout(), 0.0, 600.0);
+    let measure = CountingMeasure {
+        calls: Cell::new(0),
+    };
+    let solver = FallbackSolver;
+    let vh = 600.0;
+    assert!(engine.spine.len() < 200);
+    doc.take_changes();
+    let split = doc.text_leaves()[700];
+    apply(
+        &mut doc,
+        Sel::collapsed(Caret {
+            block: split,
+            offset: 12,
+        }),
+        Command::Break,
+    );
+    let changes = doc.take_changes();
+    engine.apply_changes(&doc, &changes);
+    let leaves = doc.text_leaves();
+    let removed = leaves[901..1100].to_vec();
+    apply(
+        &mut doc,
+        Sel {
+            anchor: Caret {
+                block: leaves[900],
+                offset: 0,
+            },
+            head: Caret {
+                block: leaves[1100],
+                offset: 0,
+            },
+        },
+        Command::DeleteForward,
+    );
+    let changes = doc.take_changes();
+    engine.apply_changes(&doc, &changes);
+    for block in removed {
+        let id = LayoutBoxId::frame(block);
+        assert!(!engine.spine.is_grouped(id));
+        assert!(engine.spine.collapsed_id(id).is_none());
+        assert!(engine.spine.content_id(id).is_none());
+    }
+    for block in doc.text_leaves() {
+        let id = LayoutBoxId::frame(block);
+        assert!(
+            engine.spine.is_grouped(id)
+                || engine.spine.collapsed_id(id).is_some()
+                || engine.spine.content_id(id).is_some()
+        );
+    }
+    let indexed_before_edit = engine.spine.len();
+    let target = doc.text_leaves()[1750];
+    assert!(engine.spine.is_grouped(LayoutBoxId::frame(target)));
+    let before = engine.total_height();
+    doc.take_changes();
+    apply(
+        &mut doc,
+        Sel::collapsed(Caret {
+            block: target,
+            offset: 2,
+        }),
+        Command::Insert {
+            text: "more ".repeat(300),
+        },
+    );
+    let changes = doc.take_changes();
+    engine.apply_changes(&doc, &changes);
+    assert!(engine.total_height() > before);
+    assert!(
+        engine.spine.len() <= indexed_before_edit + 256,
+        "remote edit expands one range"
+    );
+    assert!(engine.ensure_composed_block(&doc, target, &measure, &solver));
+    assert!(engine.block_is_on_spine(target));
+    for width in [800.0, 460.0] {
+        engine.set_viewport_width(width);
+        for fraction in [0.9, 0.4, 0.0, 0.7] {
+            let anchor = engine.anchor_at_y(engine.total_height() * fraction, &measure, &solver);
+            let (assembly, published) =
+                engine.assemble_with_doc(&doc, anchor, vh, &measure, &solver);
+            assert!(published.iterations <= MAX_ITERATIONS);
+            assert!(visible_content_is_exact(
+                &engine,
+                published.resolved_top,
+                vh
+            ));
+            assert!(assembly.window.unwrap().entries.iter().all(|e| !matches!(
+                e.kind,
+                FlowItemKind::DeferredRange { .. } | FlowItemKind::Collapsed { .. }
+            )));
+        }
+    }
 }
 
 fn paras_then_quote(n: usize) -> md_core::document::Document {
@@ -82,7 +184,7 @@ fn open_window_first_screen_is_exact() {
 
 #[test]
 fn ensure_composed_block_builds_an_offscreen_quote() {
-    let doc = paras_then_quote(80);
+    let doc = paras_then_quote(2400);
     let env = BoxLayoutEnvironment::default();
     let mut engine =
         IncrementalEngine::with_window(&doc, env, estimator(), dummy_layout(), 0.0, 80.0);
@@ -170,6 +272,73 @@ fn visible_content_is_exact(engine: &IncrementalEngine, top: md_core::Px, vh: md
             _ => true,
         }
     })
+}
+
+#[test]
+fn release_reuses_an_unshared_tree_and_preserves_a_published_snapshot() {
+    for shared in [false, true] {
+        let doc = nested_quotes(200);
+        let mut engine = IncrementalEngine::with_window(
+            &doc,
+            BoxLayoutEnvironment::default(),
+            estimator(),
+            dummy_layout(),
+            0.0,
+            1800.0,
+        );
+        let measure = CountingMeasure {
+            calls: Cell::new(0),
+        };
+        let solver = FallbackSolver;
+        let (assembly, _) =
+            engine.assemble_with_doc(&doc, ScrollAnchor::top(), 600.0, &measure, &solver);
+        let snapshot = shared.then_some(assembly);
+        let original_ptr = Rc::as_ptr(&engine.tree);
+        let original_nodes: Vec<_> = engine.tree.nodes().values().map(|node| node.id()).collect();
+        let original_deferred = engine.tree.deferred_len();
+        let original_text = snapshot.as_ref().map(|frame| format!("{:?}", frame.tree));
+        assert_eq!(Rc::strong_count(&engine.tree), if shared { 2 } else { 1 });
+
+        let height = engine.total_height();
+        let far = (height - 1.0).max(0.0);
+        engine.run_collapse(far, 600.0, ScrollAnchor::top().item);
+        let released = engine.run_release(far, 600.0, ScrollAnchor::top().item);
+        assert!(released > 0, "fixture must release actual boxes");
+        assert_eq!(engine.total_height(), height);
+        let removed: Vec<_> = original_nodes
+            .iter()
+            .copied()
+            .filter(|id| !engine.tree.nodes().contains_key(id))
+            .collect();
+        assert!(!removed.is_empty());
+        assert!(engine.tree.deferred_len() > original_deferred);
+        if let Some(snapshot) = snapshot {
+            assert_ne!(Rc::as_ptr(&engine.tree), original_ptr);
+            assert_eq!(format!("{:?}", snapshot.tree), original_text.unwrap());
+            assert!(
+                removed
+                    .iter()
+                    .all(|id| snapshot.tree.nodes().contains_key(id))
+            );
+        } else {
+            assert_eq!(
+                Rc::as_ptr(&engine.tree),
+                original_ptr,
+                "releasing boxes without a snapshot must not clone the layout tree"
+            );
+        }
+
+        let (_, published) =
+            engine.assemble_with_doc(&doc, ScrollAnchor::top(), 600.0, &measure, &solver);
+        assert_eq!(published.resolved_top, 0.0);
+        assert_eq!(engine.total_height(), height);
+        assert!(visible_content_is_exact(
+            &engine,
+            published.resolved_top,
+            600.0
+        ));
+        assert!(engine.tree.nodes().contains_key(&first_quote_box(&doc)));
+    }
 }
 
 #[test]

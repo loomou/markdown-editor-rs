@@ -6,6 +6,7 @@ mod blocks;
 mod estimate;
 mod lists;
 mod outline;
+mod paste_coalescing;
 mod random_edits;
 mod spine;
 mod text_only;

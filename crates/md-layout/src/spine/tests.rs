@@ -180,6 +180,10 @@ fn assert_box_maps_match_items(spine: &FlowSpine) {
             FlowItemKind::Collapsed { box_id } => {
                 collapsed_of.insert(box_id, item.id);
             }
+            FlowItemKind::DeferredRange { first } => {
+                assert!(spine.deferred_ranges.contains_key(&first));
+                assert!(spine.is_grouped(first));
+            }
             FlowItemKind::Gap => {}
         }
     }
@@ -196,6 +200,7 @@ fn assert_records_on_tree(spine: &FlowSpine, tree: &crate::box_tree::BoxTree) {
             | FlowItemKind::ContainerOpen { box_id }
             | FlowItemKind::ContainerClose { box_id } => (box_id, false),
             FlowItemKind::Collapsed { box_id } => (box_id, true),
+            FlowItemKind::DeferredRange { first } => (first, true),
             FlowItemKind::Gap => continue,
         };
         if tree.nodes.contains_key(&box_id) {

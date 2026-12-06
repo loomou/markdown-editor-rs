@@ -22,6 +22,53 @@ fn keep_screens(engine: &IncrementalEngine) -> f64 {
     }
 }
 
+#[test]
+fn text_layout_invalidation_remeasures_visible_content_without_rebuilding_tree_or_index() {
+    let doc = tall_doc();
+    let mut engine = IncrementalEngine::with_window(
+        &doc,
+        BoxLayoutEnvironment::default(),
+        estimator(),
+        dummy_layout(),
+        0.0,
+        1800.0,
+    );
+    let measure = CountingMeasure {
+        calls: Cell::new(0),
+    };
+    let (before, _) =
+        engine.assemble_with_doc(&doc, ScrollAnchor::top(), 600.0, &measure, &FallbackSolver);
+    let first = *before.geometries.keys().next().unwrap();
+    let old_height = before.geometries[&first].border_box_height;
+    let flatten = engine.flatten_gens;
+    let index_builds = md_layout::hot_path::height_index_builds();
+    engine.invalidate_text_layout();
+    let (after, _) = engine.assemble_with_doc(
+        &doc,
+        ScrollAnchor::top(),
+        600.0,
+        &HalfMeasure,
+        &FallbackSolver,
+    );
+    assert_eq!(engine.flatten_gens, flatten);
+    assert_eq!(md_layout::hot_path::height_index_builds(), index_builds);
+    assert_eq!(before.geometries[&first].border_box_height, old_height);
+    assert!(after.geometries[&first].border_box_height < old_height);
+    assert_eq!(engine.doc_rebuilds(), 0);
+    let calls = engine.store.solve_calls;
+    engine.assemble_with_doc(
+        &doc,
+        ScrollAnchor::top(),
+        600.0,
+        &HalfMeasure,
+        &FallbackSolver,
+    );
+    assert_eq!(
+        calls, engine.store.solve_calls,
+        "unchanged frame must reuse geometry"
+    );
+}
+
 fn warm_content_count(engine: &IncrementalEngine, top: Px, vh: Px) -> usize {
     let pad = keep_screens(engine) * vh;
     let lo = (top - pad).max(0.0);

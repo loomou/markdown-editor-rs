@@ -182,10 +182,90 @@ fn selection_after_front_split_with_deferred_end(cx: &mut TestAppContext) {
             "reversed selection direction must highlight the same visible text"
         );
         assert_eq!(
-            frame.selection_device.len(),
-            flipped.selection_device.len(),
+            frame.selection_device,
+            flipped.selection_device,
             "selection rectangles must be direction-independent"
         );
+    });
+}
+
+#[gpui::test]
+fn visible_selection_matches_leaf_rectangles_across_deferred_nested_ranges(
+    cx: &mut TestAppContext,
+) {
+    let cx = cx.add_empty_window();
+    cx.update(|window, app| {
+        let source = "paragraph text alpha\n\n> quote text\n>\n> - first\n>   - nested\n> - last\n\n| a | b |\n| --- | --- |\n| c | d |\n\nend paragraph\n\n".repeat(60);
+        let mut doc = Doc::new(load_markdown(&source, editor_options()));
+        let first = doc.first_text_leaf().unwrap();
+        let (_, inserted) = doc.document.split_leaf(first, 1);
+        let leaves = doc.text_leaves();
+        assert!(inserted > *leaves.last().unwrap());
+        let positions: HashMap<_, _> = leaves.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+        let theme = DocumentTheme::one_dark();
+        let env = BoxLayoutEnvironment::default();
+        let shaper = shaper(window, app, &theme);
+        let snap = SnapOperator::new(1.0);
+        for fraction in [0.0, 0.45, 0.98] {
+            let mut engine = IncrementalEngine::with_window(
+                &doc.document, env, Estimator::from_theme(&theme), theme.layout_theme(), 0.0, 300.0,
+            );
+            let anchor = engine.anchor_at_y(engine.total_height() * fraction, &shaper, &FallbackSolver);
+            let (assembly, published) = engine.assemble_with_doc(
+                &doc.document, anchor, 300.0, &shaper, &FallbackSolver,
+            );
+            assert!(assembly.tree.has_deferred());
+            let cursor = Cursor { block: inserted, offset: 0 };
+            let render = |selection, marked| from_assembly(
+                FrameContext { doc: &doc, env, shaper: &shaper, snap: &snap, theme: &theme },
+                &FrameRequest {
+                    viewport: (env.viewport_width, 300.0), scroll: published.resolved_top,
+                    cursor, selection, marked, search_query: "", search_skip: None,
+                },
+                md_layout::assembly::Assembly {
+                    tree: Rc::clone(&assembly.tree),
+                    table_cons: Rc::clone(&assembly.table_cons),
+                    heights: assembly.heights.clone(),
+                    geometries: assembly.geometries.clone(),
+                    window: assembly.window.clone(),
+                    island_stats: Default::default(),
+                }, SnapshotRevs::default(),
+            );
+            let base = render(None, None);
+            let visible: std::collections::BTreeSet<_> = base.texts.iter()
+                .filter(|text| text.box_id.is_caret_role()).map(|text| text.block)
+                .chain(base.cells.iter().map(|cell| cell.block)).collect();
+            assert!(!visible.is_empty());
+            let table = leaves.iter().position(|&id| doc.kind(id) == Some(BlockKind::TableCell)).unwrap();
+            for (lo, hi) in [(1, leaves.len() - 1), (1, 30), (120, 200), (table, table + 3)] {
+                let start = Cursor { block: leaves[lo], offset: 1 };
+                let end = Cursor { block: leaves[hi], offset: doc.text(leaves[hi]).unwrap().len() };
+                // A single-leaf selection needs no ordering at all. Assemble the
+                // expected highlight from these independent pieces in visible-ID order.
+                let mut expected = Vec::new();
+                for &block in &visible {
+                    let position = positions[&block];
+                    if position < lo || position > hi { continue; }
+                    let from = Cursor { block, offset: if block == start.block { start.offset } else { 0 } };
+                    let to = Cursor { block, offset: if block == end.block { end.offset } else { doc.text(block).unwrap().len() } };
+                    expected.extend(render(Some((from, to)), None).selection_device.iter().copied());
+                }
+                for selection in [(start, end), (end, start)] {
+                    let mut actual = render(Some(selection), None).selection_device.clone();
+                    actual.sort_by_key(|rect| rect.block);
+                    assert_eq!(actual, expected, "scroll {fraction}, range {lo}..{hi}");
+                }
+            }
+            let block = *visible.first().unwrap();
+            let range = 0..doc.text(block).unwrap().len();
+            let selected = render(Some((Cursor { block, offset: range.end }, Cursor { block, offset: 0 })), None);
+            let marked = render(None, Some((block, range)));
+            assert_eq!(
+                selected.selection_device.iter().map(|rect| rect.rect).collect::<Vec<_>>(),
+                marked.ime_device,
+                "IME marked range must retain the same single-leaf geometry"
+            );
+        }
     });
 }
 

@@ -83,6 +83,7 @@ impl FlowSpine {
         tree: &crate::box_tree::BoxTree,
         box_id: LayoutBoxId,
     ) -> bool {
+        self.expand_deferred_for(box_id);
         let Some(item) = self.collapsed_of.get(&box_id).copied() else {
             return false;
         };
@@ -110,6 +111,7 @@ impl FlowSpine {
     }
 
     pub fn refresh_gaps_of(&mut self, tree: &BoxTree, container: LayoutBoxId) -> bool {
+        self.expand_deferred_children(container);
         use super::gap::FlowBoundary;
         let (Some(open), Some(close)) = (
             self.open_of.get(&container).copied(),
@@ -172,6 +174,7 @@ impl FlowSpine {
             | FlowItemKind::Collapsed { box_id }
             | FlowItemKind::ContainerOpen { box_id }
             | FlowItemKind::ContainerClose { box_id } => box_id,
+            FlowItemKind::DeferredRange { first } => first,
             FlowItemKind::Gap => unreachable!("caller skips gaps"),
         }
     }

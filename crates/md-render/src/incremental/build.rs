@@ -111,6 +111,7 @@ impl IncrementalEngine {
                             collapsed_in_window = true;
                         }
                     }
+                    FlowItemKind::DeferredRange { .. } => collapsed_in_window = true,
                     FlowItemKind::ContainerOpen { .. }
                     | FlowItemKind::ContainerClose { .. }
                     | FlowItemKind::Gap => {}
@@ -354,6 +355,7 @@ impl IncrementalEngine {
         if !self.tree.has_deferred() {
             return 0;
         }
+        self.spine.expand_deferred_in(lo, hi);
         let mut pending = Vec::new();
         for pos in self.spine.visible(lo, hi) {
             let item = self.spine.item_at(pos);
@@ -415,6 +417,7 @@ impl IncrementalEngine {
     }
 
     fn compose_box(&mut self, doc: &md_core::document::Document, id: LayoutBoxId) {
+        self.spine.expand_deferred_for(id);
         if self.tree.nodes().contains_key(&id) {
             return;
         }

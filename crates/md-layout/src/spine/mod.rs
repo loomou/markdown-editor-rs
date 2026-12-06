@@ -1,9 +1,10 @@
 use crate::box_tree::LayoutBoxId;
 use md_core::Px;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 mod chunks;
 mod collapse;
+mod deferred;
 mod expand;
 mod fenwick;
 mod flatten;
@@ -11,6 +12,7 @@ mod gap;
 mod height;
 mod item;
 mod query;
+mod retheme;
 mod splice;
 mod tree_walk;
 mod window;
@@ -31,6 +33,8 @@ pub struct FlowSpine {
     open_of: BTreeMap<LayoutBoxId, FlowItemId>,
     close_of: BTreeMap<LayoutBoxId, FlowItemId>,
     collapsed_of: BTreeMap<LayoutBoxId, FlowItemId>,
+    deferred_ranges: HashMap<LayoutBoxId, deferred::DeferredRange>,
+    deferred_range_of: Vec<u32>,
     estimated_count: u32,
     content_count: u32,
     exact_content_in_epoch: u32,

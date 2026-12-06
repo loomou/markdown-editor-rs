@@ -14,6 +14,28 @@ pub fn height_index_builds() -> u64 {
     HEIGHT_INDEX_BUILD.with(std::cell::Cell::get)
 }
 
+#[cfg(feature = "hot_path")]
+std::thread_local! {
+    static TIMINGS: std::cell::RefCell<std::collections::BTreeMap<&'static str, f64>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+/// Inclusive CPU stage totals for a benchmark scope; stages may be nested.
+#[inline]
+pub fn record_time(stage: &'static str, elapsed: std::time::Duration) {
+    #[cfg(feature = "hot_path")]
+    TIMINGS.with(|times| {
+        *times.borrow_mut().entry(stage).or_default() += elapsed.as_secs_f64() * 1000.0;
+    });
+    #[cfg(not(feature = "hot_path"))]
+    let _ = (stage, elapsed);
+}
+
+#[cfg(feature = "hot_path")]
+pub fn take_timings() -> std::collections::BTreeMap<&'static str, f64> {
+    TIMINGS.with(|times| std::mem::take(&mut *times.borrow_mut()))
+}
+
 #[inline(always)]
 pub(crate) fn add_flow_lower() {
     #[cfg(feature = "hot_path")]

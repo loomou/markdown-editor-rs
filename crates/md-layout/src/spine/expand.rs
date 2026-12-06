@@ -16,6 +16,7 @@ impl FlowSpine {
         bottom: Px,
         heights: &dyn Fn(LayoutBoxId, Px) -> HeightState,
     ) -> u32 {
+        self.expand_deferred_in(top, bottom);
         let mut rounds = 0u32;
         loop {
             let range = self.visible(top, bottom);
@@ -90,6 +91,15 @@ impl FlowSpine {
         target: LayoutBoxId,
         heights: &dyn Fn(LayoutBoxId, Px) -> HeightState,
     ) -> bool {
+        let mut cur = Some(target);
+        while let Some(id) = cur {
+            self.expand_deferred_for(id);
+            cur = tree
+                .nodes
+                .get(&id)
+                .and_then(|n| n.parent)
+                .or_else(|| tree.deferred(id).and_then(|d| d.parent));
+        }
         let mut rounds = 0u32;
         loop {
             if self.content_of.contains_key(&target) {

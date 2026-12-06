@@ -95,6 +95,14 @@ impl Chunked {
             .flat_map(move |&slot| self.slots[slot as usize].iter())
     }
 
+    pub(super) fn for_each_mut(&mut self, mut f: impl FnMut(&mut FlowItem)) {
+        for &slot in &self.order {
+            for item in &mut self.slots[slot as usize] {
+                f(item);
+            }
+        }
+    }
+
     pub(super) fn range(&self, range: Range<usize>) -> impl Iterator<Item = &FlowItem> + '_ {
         let end = range.end;
         let mut cursor = range.start;

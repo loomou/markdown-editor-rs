@@ -11,6 +11,10 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::rc::Rc;
 
+#[cfg(test)]
+#[path = "tests/change_coalescing.rs"]
+mod tests;
+
 impl IncrementalEngine {
     fn splices_replayable(&self, doc: &Document, changes: &ChangeSet) -> bool {
         let mut transient: HashSet<NodeId> = HashSet::new();
@@ -285,8 +289,10 @@ impl IncrementalEngine {
         let mut removed = Vec::new();
         let main = self.box_id_in_tree(index).or_else(|| {
             let frame = LayoutBoxId::frame(index);
-            (self.spine.content_id(frame).is_some() || self.spine.collapsed_id(frame).is_some())
-                .then_some(frame)
+            (self.spine.content_id(frame).is_some()
+                || self.spine.collapsed_id(frame).is_some()
+                || self.spine.is_grouped(frame))
+            .then_some(frame)
         });
         if let Some(id) = main {
             self.collect_islands(id, out);
@@ -512,70 +518,50 @@ fn collect_tables_under(doc: &Document, root: NodeId, out: &mut Vec<u32>) {
 }
 
 fn coalesce_chained_removals(changes: &ChangeSet) -> Cow<'_, ChangeSet> {
-    let splice_count = changes
-        .changes
-        .iter()
-        .filter(|c| matches!(c, DocChange::TreeSpliced { .. }))
-        .count();
-    if splice_count < 2 {
-        return Cow::Borrowed(changes);
-    }
-    let mut groups: Vec<(NodeId, Vec<usize>)> = Vec::new();
+    let mut chains: Vec<Vec<usize>> = Vec::new();
+    let mut previous = None;
     for (i, c) in changes.changes.iter().enumerate() {
-        if let DocChange::TreeSpliced { parent, .. } = c {
-            match groups.iter_mut().find(|(p, _)| p == parent) {
-                Some((_, idxs)) => idxs.push(i),
-                None => groups.push((*parent, vec![i])),
+        match c {
+            DocChange::TreeSpliced {
+                parent,
+                before,
+                removed,
+                inserted,
+            } if removed.len() == 1 && inserted.is_empty() => {
+                if let Some((prev_idx, prev_parent, prev_before)) = previous
+                    && prev_parent == *parent
+                    && prev_before == Some(removed[0])
+                {
+                    if let Some(chain) = chains.last_mut()
+                        && chain.last() == Some(&prev_idx)
+                    {
+                        chain.push(i);
+                    } else {
+                        chains.push(vec![prev_idx, i]);
+                    }
+                }
+                previous = Some((i, *parent, *before));
             }
+            // Text patches read the final document and do not change sibling
+            // order. Keep them in place while merging the surrounding deletes.
+            DocChange::TextChanged { .. } => {}
+            // Insertion, reparenting, replacement and attribute changes are
+            // barriers. A paste's insertion must not disable the prior chain,
+            // nor may a chain move a removal across an intervening operation.
+            _ => previous = None,
         }
+    }
+    if chains.is_empty() {
+        return Cow::Borrowed(changes);
     }
     let mut merged_spots: Vec<(usize, DocChange)> = Vec::new();
     let mut drop: HashSet<usize> = HashSet::new();
-    for (_parent, idxs) in &groups {
-        let linked: Vec<&DocChange> = idxs
-            .iter()
-            .map(|&i| &changes.changes[i])
-            .filter(|c| {
-                matches!(
-                    c,
-                    DocChange::TreeSpliced {
-                        removed,
-                        inserted,
-                        ..
-                    } if removed.len() == 1 && inserted.is_empty()
-                )
-            })
-            .collect();
-        if linked.len() < 2 {
-            continue;
-        }
-        let chained = linked.windows(2).all(|w| {
-            let (
-                DocChange::TreeSpliced {
-                    before: prev_before,
-                    ..
-                },
-                DocChange::TreeSpliced {
-                    removed: next_removed,
-                    ..
-                },
-            ) = (&w[0], &w[1])
-            else {
-                return false;
-            };
-            prev_before.map(|b| b == next_removed[0]).unwrap_or(false)
-        });
-        if !chained {
-            continue;
-        }
-        if linked.len() != idxs.len() {
-            continue;
-        }
+    for idxs in &chains {
         let head_idx = idxs[0];
-        let mut removed: Vec<NodeId> = Vec::with_capacity(linked.len());
-        for c in linked.iter().rev() {
-            let DocChange::TreeSpliced { removed: r, .. } = c else {
-                unreachable!("filtered above");
+        let mut removed: Vec<NodeId> = Vec::with_capacity(idxs.len());
+        for &idx in idxs.iter().rev() {
+            let DocChange::TreeSpliced { removed: r, .. } = &changes.changes[idx] else {
+                unreachable!("removal chain");
             };
             removed.extend(r.iter().copied());
         }
@@ -583,9 +569,9 @@ fn coalesce_chained_removals(changes: &ChangeSet) -> Cow<'_, ChangeSet> {
             parent,
             before: tail_before,
             ..
-        } = linked.last().expect("checked len")
+        } = &changes.changes[*idxs.last().expect("nonempty chain")]
         else {
-            unreachable!("filtered above");
+            unreachable!("removal chain");
         };
         merged_spots.push((
             head_idx,
@@ -598,16 +584,14 @@ fn coalesce_chained_removals(changes: &ChangeSet) -> Cow<'_, ChangeSet> {
         ));
         drop.extend(idxs.iter().skip(1).copied());
     }
-    if merged_spots.is_empty() {
-        return Cow::Borrowed(changes);
-    }
+    let mut merged_spots = merged_spots.into_iter().peekable();
     let mut out = Vec::with_capacity(changes.changes.len() - drop.len());
     for (i, c) in changes.changes.iter().enumerate() {
         if drop.contains(&i) {
             continue;
         }
-        if let Some((_, merged)) = merged_spots.iter().find(|(spot, _)| *spot == i) {
-            out.push(merged.clone());
+        if merged_spots.peek().is_some_and(|(spot, _)| *spot == i) {
+            out.push(merged_spots.next().expect("peeked merge").1);
         } else {
             out.push(c.clone());
         }

@@ -39,6 +39,99 @@ fn window(bottom: md_core::Px) -> ComposeWindow {
 }
 
 #[test]
+fn grouped_deferred_ranges_preserve_heights_and_direct_offsets() {
+    let doc = many_paras_and_a_quote(2200);
+    let tree = compose_window(&doc, &layout(), window(80.0), &metrics());
+    let heights = |id, _| HeightState::Estimated(tree.deferred_height(id).unwrap_or(20.0));
+    let full = FlowSpine::flatten_complete(&tree, 800.0, &heights);
+    let mut grouped = FlowSpine::flatten(&tree, 800.0, &heights);
+    assert!(grouped.len() < full.len() / 10);
+    assert_eq!(grouped.total_height(), full.total_height());
+    let leaves = doc.text_leaves();
+    let targets = [1090, 2190, 150, 1150].map(|index| {
+        let target = LayoutBoxId::frame(leaves[index]);
+        let expected = full.item_top(full.collapsed_id(target).unwrap()).unwrap();
+        (target, expected)
+    });
+    let count = grouped.len();
+    for (target, expected) in targets {
+        assert_eq!(grouped.deferred_top(target), Some(expected));
+    }
+    assert_eq!(grouped.len(), count, "coordinate lookup expanded a range");
+    for (target, expected) in targets {
+        grouped.expand_deferred_for(target);
+        assert_eq!(grouped.deferred_top(target), None);
+        let actual = grouped
+            .item_top(grouped.collapsed_id(target).unwrap())
+            .unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(grouped.total_height(), full.total_height());
+        assert_eq!(
+            grouped.y_to_item(actual + 1.0),
+            grouped.collapsed_id(target)
+        );
+    }
+    grouped.expand_deferred_in(0.0, grouped.total_height());
+    assert_eq!(grouped.len(), full.len());
+    assert_eq!(grouped.total_height(), full.total_height());
+}
+
+#[test]
+fn grouped_ranges_keep_mixed_margins_at_range_boundaries() {
+    use crate::compose::LayoutTheme;
+    use crate::style::{BoxDisplay, BoxLayoutStyle, Edges};
+    use md_core::block::BlockKind;
+    let source = "# heading\n\nparagraph\n\n> quote\n\n- item\n\n".repeat(400);
+    let doc = load_markdown(&source, editor_options());
+    let theme = LayoutTheme::from_resolver(|kind| BoxLayoutStyle {
+        margin: Edges {
+            top: if kind == BlockKind::Paragraph {
+                3.0
+            } else {
+                7.0
+            },
+            bottom: 5.0,
+            ..Edges::ZERO
+        },
+        gap: 2.0,
+        display: BoxDisplay::FlowStack,
+        padding: Edges::ZERO,
+        border: Edges::ZERO,
+    });
+    let tree = compose_window(&doc, &theme, window(80.0), &metrics());
+    let heights = |id, _| HeightState::Estimated(tree.deferred_height(id).unwrap_or(20.0));
+    let full = FlowSpine::flatten_complete(&tree, 800.0, &heights);
+    let mut grouped = FlowSpine::flatten(&tree, 800.0, &heights);
+    assert!(grouped.len() < full.len() / 5);
+    assert_eq!(grouped.total_height(), full.total_height());
+    let children: Vec<_> = doc.arena.children(doc.root).collect();
+    for child in children.iter().skip(100).step_by(127) {
+        let target = LayoutBoxId::frame(child.index);
+        if tree.deferred_height(target).is_none() {
+            continue;
+        }
+        grouped.expand_deferred_for(target);
+        assert_eq!(
+            grouped.item_top(grouped.collapsed_id(target).unwrap()),
+            full.item_top(full.collapsed_id(target).unwrap())
+        );
+    }
+    grouped.expand_deferred_in(0.0, grouped.total_height());
+    assert_eq!(grouped.total_height(), full.total_height());
+    // Materialized nested containers may remain collapsed independently of
+    // these root ranges; compare every deferred root child's actual offset.
+    for child in children {
+        let target = LayoutBoxId::frame(child.index);
+        if tree.deferred_height(target).is_some() {
+            assert_eq!(
+                grouped.item_top(grouped.collapsed_id(target).unwrap()),
+                full.item_top(full.collapsed_id(target).unwrap())
+            );
+        }
+    }
+}
+
+#[test]
 fn compose_window_skips_offscreen_top_level_boxes() {
     let doc = many_paras_and_a_quote(80);
     let theme = layout();

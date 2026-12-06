@@ -67,7 +67,7 @@ impl FlowSpine {
                 | FlowItemKind::ContainerClose { box_id }
                 | FlowItemKind::Collapsed { box_id }
                 | FlowItemKind::Content { box_id } => Some(box_id),
-                FlowItemKind::Gap => None,
+                FlowItemKind::Gap | FlowItemKind::DeferredRange { .. } => None,
             } {
                 anchors.push(box_id);
             }

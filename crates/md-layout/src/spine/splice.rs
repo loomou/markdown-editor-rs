@@ -177,14 +177,42 @@ impl FlowSpine {
         if children.is_empty() {
             out.push(self.gap_item(tree, id, FlowBoundary::Start, FlowBoundary::End));
         } else {
-            for (i, child) in children.iter().enumerate() {
+            let mut i = 0;
+            let mut deferred_run = Vec::new();
+            while i < children.len() {
+                let child = &children[i];
                 let before = if i == 0 {
                     FlowBoundary::Start
                 } else {
                     FlowBoundary::Child(children[i - 1])
                 };
                 out.push(self.gap_item(tree, id, before, FlowBoundary::Child(*child)));
+                if collapse_nested
+                    && id == tree.root
+                    && tree.deferred_len() >= super::deferred::RANGE_THRESHOLD
+                {
+                    deferred_run.clear();
+                    for &child in children[i..].iter().take(super::deferred::RANGE_CAPACITY) {
+                        if !child
+                            .block()
+                            .is_some_and(|block| block != 0 && child == LayoutBoxId::frame(block))
+                        {
+                            break;
+                        }
+                        let Some((deferred, summary)) = tree.deferred.get_with_summary(&child)
+                        else {
+                            break;
+                        };
+                        deferred_run.push((child, *deferred, summary));
+                    }
+                    if deferred_run.len() >= super::deferred::RANGE_MIN {
+                        self.push_deferred_range(tree, id, &deferred_run, out);
+                        i += deferred_run.len();
+                        continue;
+                    }
+                }
                 self.push_lowered(tree, *child, child_avail, heights, collapse_nested, out);
+                i += 1;
             }
             let last = *children.last().unwrap();
             out.push(self.gap_item(tree, id, FlowBoundary::Child(last), FlowBoundary::End));
@@ -209,6 +237,9 @@ impl FlowSpine {
     ) -> bool {
         if tree.nodes.get(&parent).is_none() {
             return false;
+        }
+        for box_id in before.into_iter().chain(removed.iter().copied()) {
+            self.expand_deferred_for(box_id);
         }
         if let Some(collapsed) = self.collapsed_ancestor(tree, parent) {
             let avail = tree.avail_width(collapsed, self.viewport_width);
@@ -277,6 +308,9 @@ impl FlowSpine {
             FlowItemKind::Collapsed { box_id } => {
                 self.collapsed_of.remove(&box_id);
             }
+            FlowItemKind::DeferredRange { first } => {
+                self.remove_deferred_range(first);
+            }
             FlowItemKind::Gap => {}
         }
     }
@@ -295,7 +329,7 @@ impl FlowSpine {
             FlowItemKind::Collapsed { box_id } => {
                 self.collapsed_of.insert(box_id, item.id);
             }
-            FlowItemKind::Gap => {}
+            FlowItemKind::Gap | FlowItemKind::DeferredRange { .. } => {}
         }
     }
 

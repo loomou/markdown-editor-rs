@@ -64,9 +64,13 @@ impl Fenwick {
     }
 
     pub(super) fn from_heights(heights: &[Px]) -> Self {
+        Self::from_height_fn(heights.len(), |i| heights[i])
+    }
+
+    pub(super) fn from_height_fn(len: usize, height: impl Fn(usize) -> Px) -> Self {
         crate::hot_path::add_height_index_build();
         let mut index = Fenwick::empty();
-        index.chunks = Self::build_chunks(0, heights.len(), &|i| heights[i]);
+        index.chunks = Self::build_chunks(0, len, &height);
         index.rebuild_outer();
         index
     }

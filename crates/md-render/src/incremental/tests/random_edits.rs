@@ -97,6 +97,7 @@ struct NodeSig {
 
 #[derive(Debug, PartialEq)]
 enum FlowKindSig {
+    DeferredRange(LayoutBoxId),
     Open(LayoutBoxId),
     Gap,
     Content(LayoutBoxId),
@@ -139,6 +140,7 @@ fn spine_signature(engine: &IncrementalEngine) -> Vec<(FlowKindSig, HeightState)
                 FlowItemKind::Gap => FlowKindSig::Gap,
                 FlowItemKind::Content { box_id } => FlowKindSig::Content(box_id),
                 FlowItemKind::Collapsed { box_id } => FlowKindSig::Collapsed(box_id),
+                FlowItemKind::DeferredRange { first } => FlowKindSig::DeferredRange(first),
                 FlowItemKind::ContainerClose { box_id } => FlowKindSig::Close(box_id),
             };
             (kind, item.height)

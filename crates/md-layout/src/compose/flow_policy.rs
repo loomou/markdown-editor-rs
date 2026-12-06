@@ -221,3 +221,69 @@ pub(super) fn type_slot_for(
     }
     TypeSlot::FromKind
 }
+
+/// Capture theme-independent margin inputs for an immutable deferred recipe.
+pub(super) fn estimate_margin(
+    doc: &Document,
+    id: NodeId,
+    kind: BlockKind,
+) -> crate::box_tree::EstimateMargin {
+    use crate::box_tree::{EstimateMargin, MarginValue};
+    let node = doc.arena.get(id).expect("live estimate node");
+    let parent = node.parent.and_then(|id| doc.arena.get(id));
+    let first = parent.is_some_and(|parent| parent.first_child == Some(id));
+    let parent_kind = parent.map(|parent| parent.kind);
+    if kind == BlockKind::List && parent_kind == Some(BlockKind::ListItem) {
+        return EstimateMargin {
+            doc_lead: false,
+            item_lead: false,
+            value: if first {
+                MarginValue::Zero
+            } else {
+                MarginValue::NestedList
+            },
+        };
+    }
+    // Resolve both ancestor policies in one walk. Keep the direct parent and
+    // first-child result for the remaining policies instead of looking them
+    // up separately for each margin flag.
+    let prose = is_prose(kind);
+    let mut quote = false;
+    let mut footnote = false;
+    if prose || kind == BlockKind::BlockQuote {
+        let mut ancestor = parent;
+        while let Some(node) = ancestor {
+            if node.kind == BlockKind::BlockQuote {
+                quote = true;
+                break;
+            }
+            footnote |= node.kind == BlockKind::FootnoteDefinition;
+            ancestor = node.parent.and_then(|id| doc.arena.get(id));
+        }
+    }
+    let value = if quote {
+        MarginValue::Quote
+    } else if prose
+        && node
+            .prev_sibling
+            .and_then(|id| doc.arena.get(id))
+            .is_some_and(|node| node.kind == BlockKind::Heading(1))
+    {
+        MarginValue::Heading
+    } else if prose && footnote {
+        MarginValue::Footnote
+    } else if first && parent_kind == Some(BlockKind::BlockQuote) {
+        MarginValue::Quote
+    } else if first && parent_kind == Some(BlockKind::FootnoteDefinition) {
+        MarginValue::Footnote
+    } else if matches!(kind, BlockKind::Heading(_) | BlockKind::Table) {
+        MarginValue::Paragraph
+    } else {
+        MarginValue::Own
+    };
+    EstimateMargin {
+        doc_lead: first && parent_kind == Some(BlockKind::DocRoot),
+        item_lead: kind != BlockKind::List && first && parent_kind == Some(BlockKind::ListItem),
+        value,
+    }
+}
