@@ -10,5 +10,6 @@ mod grapheme;
 mod heading;
 mod inline;
 mod quote;
+mod range;
 mod rule;
 mod table;

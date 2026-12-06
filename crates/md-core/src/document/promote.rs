@@ -54,7 +54,7 @@ impl Document {
         if let Some(leaf) = self.texts.get_mut(transition.id.text_id()) {
             leaf.set_projected(display, source, runs, constructs);
             if let Some(s2d) = s2d {
-                leaf.s2d = s2d;
+                leaf.s2d = s2d.into();
             }
         }
         let new_revision = self.bump_content(transition.id);
@@ -665,7 +665,7 @@ impl Document {
             )
             .1;
             leaf.set_projected(display, inner.clone(), runs, constructs);
-            leaf.s2d = collapsed;
+            leaf.s2d = collapsed.into();
         }
         let quote = self.alloc_container(BlockKind::BlockQuote);
         if let Some(alert) = bind::quote_alert_extra(&frag) {

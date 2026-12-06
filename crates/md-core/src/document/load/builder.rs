@@ -3,7 +3,6 @@ use super::walk::{LeafCtx, LeafSink};
 use crate::block::{BlockKind, NodeExtra, alignment_at};
 use crate::document::Document;
 use crate::document::arena::{DocumentArena, NodeId};
-use crate::document::bind;
 use crate::document::change::ChangeSet;
 use crate::document::focus::ConstructRecorder;
 use crate::document::order::OrderIndex;
@@ -35,6 +34,8 @@ pub(super) struct Builder {
     pub(super) parents: Vec<NodeId>,
     pub(super) hosts: Vec<HostIndent>,
     pub(super) current_leaf: Option<LeafCtx>,
+    pub(super) spare_leaf: Option<LeafCtx>,
+    pub(super) initial_load: Option<crate::document::initial_load::InitialLoadBuilder>,
     pub(super) recorder: ConstructRecorder,
     pub(super) links: Vec<Link>,
     pub(super) langs: Vec<String>,
@@ -55,9 +56,9 @@ pub(super) struct Builder {
 }
 
 impl Builder {
-    pub(super) fn new() -> Self {
-        let mut arena = DocumentArena::new();
-        let mut texts = TextStore::new();
+    pub(super) fn with_capacity(capacity: usize) -> Self {
+        let mut arena = DocumentArena::with_capacity(capacity);
+        let mut texts = TextStore::with_capacity(capacity);
         let root = arena.alloc(BlockKind::DocRoot);
         texts.push_slot();
         Builder {
@@ -67,6 +68,8 @@ impl Builder {
             parents: vec![root],
             hosts: Vec::new(),
             current_leaf: None,
+            spare_leaf: None,
+            initial_load: None,
             recorder: ConstructRecorder::new(),
             links: Vec::new(),
             langs: Vec::new(),
@@ -294,7 +297,45 @@ impl Builder {
         }
     }
 
-    pub(super) fn finish(mut self, source: String, reference_definitions: Vec<String>) -> Document {
+    pub(super) fn record_initial_leaf(&mut self, id: NodeId) {
+        if let Some(leaf) = self.texts.get_mut(id.text_id()) {
+            leaf.shrink_runs_and_pieces();
+        }
+        let Some(initial) = self.initial_load.as_mut() else {
+            return;
+        };
+        let Some(node) = self.arena.get(id) else {
+            return;
+        };
+        if node.kind.is_text_leaf()
+            && let Some(leaf) = self.texts.get(id.text_id())
+        {
+            let width = initial.counts.record(id, leaf.display());
+            let slot = id.index as usize;
+            if initial.text_widths.len() <= slot {
+                initial.text_widths.resize(slot + 1, 0);
+            }
+            initial.text_widths[slot] = width;
+        }
+        if crate::document::initial_load::is_resource(node.extra) {
+            initial.resource_nodes.push(id);
+        }
+    }
+
+    fn forget_initial_leaf(&mut self, id: NodeId) {
+        if let Some(initial) = self.initial_load.as_mut() {
+            initial.counts.forget(id);
+            if let Some(width) = initial.text_widths.get_mut(id.index as usize) {
+                *width = 0;
+            }
+        }
+    }
+
+    pub(super) fn finish(
+        mut self,
+        source: Arc<str>,
+        reference_definitions: Vec<String>,
+    ) -> Document {
         let root = self.parents[0];
         let (source_tail_blanks, source_tail_blank) = self.root_tail(root);
         let mut trailing_blank_filler = None;
@@ -305,11 +346,11 @@ impl Builder {
             trailing_blank_filler = Some(id);
         }
         self.merge_leading_front_matter(&source);
-        self.texts.shrink_runs_and_pieces();
-        Document {
+        let initial_load = self.initial_load.take();
+        let mut document = Document {
             arena: self.arena,
             texts: self.texts,
-            source: source.into(),
+            source,
             intern: std::sync::Arc::new(self.intern),
             links: std::sync::Arc::new(self.links),
             langs: std::sync::Arc::new(self.langs),
@@ -326,7 +367,13 @@ impl Builder {
             focus: None,
             block_edit: None,
             order: RefCell::new(OrderIndex::empty()),
+            line_index: RefCell::default(),
+            initial_load: RefCell::new(None),
+        };
+        if let Some(initial) = initial_load {
+            document.install_initial_load(initial);
         }
+        document
     }
 
     fn blank_paragraph(&self, id: NodeId) -> bool {
@@ -357,9 +404,8 @@ impl Builder {
 
     fn merge_leading_front_matter(&mut self, source: &str) {
         let root = self.parents[0];
-        let kids: Vec<NodeId> = self.arena.children(root).collect();
         let mut fences = Vec::with_capacity(2);
-        for &id in &kids {
+        for id in self.arena.children(root) {
             if self.blank_paragraph(id) {
                 continue;
             }
@@ -416,26 +462,21 @@ impl Builder {
         if let Some(l) = self.texts.get_mut(first.text_id()) {
             l.trim_trailing_newline();
             l.source = LeafSource::SameAsDisplay;
-            l.s2d = bind::identity_map(l.display().len());
+            l.s2d = crate::document::offset_map::OffsetMap::identity(l.display().len());
         }
+        self.record_initial_leaf(first);
+        let mut between = self.arena.get(first).and_then(|n| n.next_sibling);
+        while let Some(id) = between.filter(|id| *id != second) {
+            between = self.arena.get(id).and_then(|n| n.next_sibling);
+            self.forget_initial_leaf(id);
+            self.arena.detach(id);
+            self.texts.clear_slot(id.index);
+            self.arena.tombstone(id);
+        }
+        self.forget_initial_leaf(second);
         self.arena.detach(second);
         self.texts.clear_slot(second.index);
         self.arena.tombstone(second);
-        let mut inside = false;
-        for &id in &kids {
-            if id == first {
-                inside = true;
-                continue;
-            }
-            if id == second {
-                break;
-            }
-            if inside {
-                self.arena.detach(id);
-                self.texts.clear_slot(id.index);
-                self.arena.tombstone(id);
-            }
-        }
     }
 
     fn front_matter_fence_span(&self, source: &str, id: NodeId) -> Option<Range<usize>> {

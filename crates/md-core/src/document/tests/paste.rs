@@ -16,6 +16,46 @@ fn at(block: BlockId, offset: usize) -> Sel {
 }
 
 #[test]
+fn replacing_all_text_with_fragment_keeps_consumed_paragraph_for_undo() {
+    for reverse in [false, true] {
+        let mut doc = Doc::new(load_markdown(
+            "alpha\n\nbeta\n\ngamma\n\ndelta\n\nomega",
+            editor_options(),
+        ));
+        let original = doc.document.to_markdown();
+        let leaves = doc.document.text_leaves();
+        let first = Caret {
+            block: leaves[0],
+            offset: 0,
+        };
+        let last = Caret {
+            block: *leaves.last().unwrap(),
+            offset: 5,
+        };
+        let sel = if reverse {
+            Sel {
+                anchor: last,
+                head: first,
+            }
+        } else {
+            Sel {
+                anchor: first,
+                head: last,
+            }
+        };
+        let cursor = doc.apply(sel, fragment("one\n\ntwo"));
+        let pasted = doc.document.to_markdown();
+        assert_eq!(pasted, "one\n\ntwo");
+        for _ in 0..3 {
+            assert_eq!(doc.undo(), Some(sel));
+            assert_eq!(doc.document.to_markdown(), original);
+            assert_eq!(doc.redo(), Some(Sel::collapsed(cursor)));
+            assert_eq!(doc.document.to_markdown(), pasted);
+        }
+    }
+}
+
+#[test]
 fn plain_paste_list_markers_does_not_splice() {
     let mut doc = load_markdown("hello\n", editor_options());
     let _ = doc.take_changes();

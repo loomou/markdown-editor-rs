@@ -110,7 +110,7 @@ struct PlacedHit {
 #[cfg(test)]
 pub(crate) fn inline_constructs(
     source: &str,
-    s2d: &[usize],
+    s2d: &(impl crate::document::offset_map::OffsetAccess + ?Sized),
     definitions: &[String],
 ) -> Vec<InlineConstruct> {
     finish_constructs(&raw_constructs(source, definitions), s2d)
@@ -118,8 +118,6 @@ pub(crate) fn inline_constructs(
 
 pub(crate) fn raw_constructs(source: &str, definitions: &[String]) -> Vec<RawConstruct> {
     let parse_source = crate::document::bind::with_definitions(source, definitions);
-    crate::document::metrics::note_parser();
-    crate::document::metrics::note_construct();
     let parsed = Parsed::inline_only(parse_source.as_ref(), sanitized_editor_options());
     constructs_from_parsed(source, &parsed)
 }
@@ -231,7 +229,10 @@ pub(crate) fn literal_construct(
     }
 }
 
-pub(crate) fn finish_constructs(raws: &[RawConstruct], s2d: &[usize]) -> Vec<InlineConstruct> {
+pub(crate) fn finish_constructs(
+    raws: &[RawConstruct],
+    s2d: &(impl crate::document::offset_map::OffsetAccess + ?Sized),
+) -> Vec<InlineConstruct> {
     raws.iter()
         .filter_map(|raw| finish_construct(s2d, raw.source.clone(), raw.inner.clone()))
         .collect()
@@ -301,7 +302,7 @@ fn cover_inners(stack: &mut [OpenMark], lo: usize, hi: usize) {
 }
 
 fn finish_construct(
-    s2d: &[usize],
+    s2d: &(impl crate::document::offset_map::OffsetAccess + ?Sized),
     source: Range<usize>,
     inner: Range<usize>,
 ) -> Option<InlineConstruct> {
@@ -458,7 +459,7 @@ pub(crate) fn project_focus(
     source: &str,
     collapsed_display: &str,
     collapsed_runs: &[InlineRun],
-    collapsed_s2d: &[usize],
+    collapsed_s2d: &(impl crate::document::offset_map::OffsetAccess + ?Sized),
     recorded: &[RawConstruct],
     query: FocusQuery,
 ) -> Option<FocusProjection> {
@@ -513,7 +514,7 @@ fn expand_many(
     source: &str,
     collapsed_display: &str,
     collapsed_runs: &[InlineRun],
-    collapsed_s2d: &[usize],
+    collapsed_s2d: &(impl crate::document::offset_map::OffsetAccess + ?Sized),
     constructs: &[InlineConstruct],
     hits: &[InlineConstruct],
     src: usize,
@@ -693,7 +694,7 @@ fn reveal_link(run: &InlineRun) -> Option<u32> {
 fn push_hit_runs(
     out_runs: &mut Vec<InlineRun>,
     collapsed_runs: &[InlineRun],
-    collapsed_s2d: &[usize],
+    collapsed_s2d: &(impl crate::document::offset_map::OffsetAccess + ?Sized),
     hit: &InlineConstruct,
     vis_start: usize,
 ) {
@@ -747,7 +748,11 @@ fn push_hit_runs(
     }
 }
 
-fn focus_s2d_many(collapsed_s2d: &[usize], source_len: usize, placed: &[PlacedHit]) -> Vec<usize> {
+fn focus_s2d_many(
+    collapsed_s2d: &(impl crate::document::offset_map::OffsetAccess + ?Sized),
+    source_len: usize,
+    placed: &[PlacedHit],
+) -> Vec<usize> {
     let mut s2d = if collapsed_s2d.len() == source_len + 1 {
         collapsed_s2d.to_vec()
     } else {

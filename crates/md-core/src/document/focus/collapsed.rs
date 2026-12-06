@@ -1,5 +1,6 @@
 use super::RawConstruct;
 use crate::document::bind::{display_to_source_first, display_to_source_inner, source_to_display};
+use crate::document::offset_map::OffsetMap;
 use crate::document::{Caret, Document, NodeId};
 use crate::inline::InlineRun;
 
@@ -30,14 +31,14 @@ impl Document {
             .unwrap_or(&[])
     }
 
-    pub(crate) fn collapsed_s2d(&self, id: NodeId) -> Vec<usize> {
+    pub(crate) fn collapsed_s2d(&self, id: NodeId) -> OffsetMap {
         let Some(leaf) = self
             .arena
             .get(id)
             .and_then(|n| n.text)
             .and_then(|tid| self.texts.get(tid))
         else {
-            return Vec::new();
+            return OffsetMap::default();
         };
         if leaf.s2d.len() == leaf.source_str(&self.source).len() + 1
             && leaf.s2d.last().copied() == Some(leaf.display().len())
@@ -56,9 +57,10 @@ impl Document {
             &self.reference_definitions,
         )
         .1
+        .into()
     }
 
-    pub(crate) fn visual_s2d(&self, id: NodeId) -> Vec<usize> {
+    pub(crate) fn visual_s2d(&self, id: NodeId) -> OffsetMap {
         let source_len = self
             .arena
             .get(id)
@@ -70,7 +72,7 @@ impl Document {
             && Some(f.s2d.len()) == source_len.map(|n| n + 1)
             && f.s2d.last().copied() == Some(f.display.len())
         {
-            return f.s2d.clone();
+            return f.s2d.clone().into();
         }
         self.collapsed_s2d(id)
     }

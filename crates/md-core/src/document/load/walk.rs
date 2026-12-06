@@ -7,6 +7,10 @@ use crate::inline::InlineMarks;
 use pulldown_cmark::{NodeKind, NodeRef, Options, Parsed};
 use std::ops::Range;
 
+#[cfg(test)]
+#[path = "walk_tests.rs"]
+mod tests;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum LeafSink {
     Text,
@@ -87,17 +91,80 @@ impl InlineEndKind {
     }
 }
 
-pub(super) fn load_via_tree(md: &str, mut opts: Options) -> Document {
+pub(super) fn load_via_tree(md: &str, opts: Options) -> Document {
+    let md = md.strip_prefix('\u{feff}').unwrap_or(md);
+    let source = if md.as_bytes().contains(&b'\r') {
+        super::fold_cr(md).into()
+    } else {
+        std::sync::Arc::<str>::from(md)
+    };
+    load_source(source, opts, false)
+}
+
+pub(super) fn load_source(
+    source: std::sync::Arc<str>,
+    mut opts: Options,
+    initial_summary: bool,
+) -> Document {
     opts.remove(Options::ENABLE_DEFINITION_LIST);
-    let source = super::normalize_markdown_source(md);
-    crate::document::metrics::note_parser();
+    #[cfg(feature = "bench-support")]
+    let timer = crate::document::load_timings::Span::new("parser");
     let parsed = Parsed::new(&source, opts);
-    document_of(&parsed, source.clone())
+    #[cfg(feature = "bench-support")]
+    drop(timer);
+    let document = build_document(&parsed, source.clone(), initial_summary);
+    #[cfg(feature = "bench-support")]
+    let _timer = crate::document::load_timings::Span::new("parser_drop");
+    drop(parsed);
+    document
 }
 
 pub(super) fn document_of(parsed: &Parsed<'_>, source: String) -> Document {
-    let mut builder = Builder::new();
+    build_document(parsed, source.into(), false)
+}
+
+fn build_document(
+    parsed: &Parsed<'_>,
+    source: std::sync::Arc<str>,
+    initial_summary: bool,
+) -> Document {
+    #[cfg(feature = "bench-support")]
+    let _timer = crate::document::load_timings::Span::new("model");
+    let node_count = parsed.node_count();
+    let node_limit = source.len().saturating_mul(3) / 20;
+    // Inline-heavy trees can have many parser nodes but few arena slots.
+    let capacity = if node_count >= 32_768 && node_count <= node_limit {
+        node_count / 2
+    } else {
+        0
+    };
+    let mut builder = Builder::with_capacity(capacity);
+    let summary_capacity = if capacity != 0 {
+        // Containers and inline nodes do not need text slots. Keep the same
+        // power-of-two growth budget as an unreserved text store, capped by
+        // the existing arena estimate. Small parses avoid this extra walk.
+        let (blocks, leaves) = model_node_counts(parsed);
+        if leaves != 0 {
+            builder
+                .texts
+                .reserve_leaves(capacity.min(leaves.next_power_of_two()));
+        }
+        capacity.min(blocks.next_power_of_two())
+    } else {
+        0
+    };
+    if initial_summary {
+        builder.initial_load = Some(
+            crate::document::initial_load::InitialLoadBuilder::with_capacity(summary_capacity),
+        );
+    }
+    #[cfg(feature = "bench-support")]
+    let timer = crate::document::load_timings::Span::new("model_walk");
     walk_all(&mut builder, &source, parsed);
+    #[cfg(feature = "bench-support")]
+    drop(timer);
+    #[cfg(feature = "bench-support")]
+    let _timer = crate::document::load_timings::Span::new("model_finish");
     let mut spans: Vec<_> = parsed
         .reference_definitions()
         .iter()
@@ -110,6 +177,46 @@ pub(super) fn document_of(parsed: &Parsed<'_>, source: String) -> Document {
         .filter_map(|span| source.get(span).map(str::to_string))
         .collect();
     builder.finish(source, reference_definitions)
+}
+
+fn model_node_counts(parsed: &Parsed<'_>) -> (usize, usize) {
+    let mut blocks = 1; // Document root.
+    let mut leaves = 0;
+    let mut stack = Vec::new();
+    let mut next = parsed.root().first_child();
+    while let Some(node) = next {
+        blocks += 1;
+        next = node.next_sibling();
+        match node.kind() {
+            NodeKind::List(_)
+            | NodeKind::ListItem(_)
+            | NodeKind::BlockQuote(_)
+            | NodeKind::FootnoteDefinition(_)
+            | NodeKind::Table(_)
+            | NodeKind::TableHead
+            | NodeKind::TableRow => {
+                if let Some(child) = node.first_child() {
+                    if let Some(sibling) = next {
+                        stack.push(sibling);
+                    }
+                    next = Some(child);
+                }
+            }
+            NodeKind::Paragraph
+            | NodeKind::TightParagraph
+            | NodeKind::Heading(_)
+            | NodeKind::CodeBlock(_)
+            | NodeKind::HtmlBlock
+            | NodeKind::MetadataBlock(_)
+            | NodeKind::Rule
+            | NodeKind::TableCell => leaves += 1,
+            _ => {}
+        }
+        if next.is_none() {
+            next = stack.pop();
+        }
+    }
+    (blocks, leaves)
 }
 
 fn walk_all(builder: &mut Builder, source: &str, parsed: &Parsed<'_>) {
@@ -328,14 +435,18 @@ fn visit<'a, 'i>(
                     header: builder.header_row,
                 },
             );
-            builder.enter_leaf(id, BlockKind::TableCell, LeafSink::Text, span);
-            stack.push(Item::CloseLeaf {
-                allow_standalone: false,
-            });
             let mut inner = ctx;
             if builder.header_row {
                 inner.marks = inner.marks.union(InlineMarks::STRONG);
             }
+            if builder.try_plain_leaf(source, node, inner, id, false) {
+                return;
+            }
+            builder.enter_leaf(id, BlockKind::TableCell, LeafSink::Text, span);
+            builder.reserve_simple_leaf(node);
+            stack.push(Item::CloseLeaf {
+                allow_standalone: false,
+            });
             push_children(stack, node, inner);
         }
         NodeKind::Paragraph | NodeKind::TightParagraph => {
@@ -343,7 +454,11 @@ fn visit<'a, 'i>(
                 builder.mark_enclosing_list_loose();
             }
             let id = builder.alloc(BlockKind::Paragraph);
+            if builder.try_plain_leaf(source, node, ctx, id, true) {
+                return;
+            }
             builder.enter_leaf(id, BlockKind::Paragraph, LeafSink::Text, span);
+            builder.reserve_simple_leaf(node);
             let allow_standalone =
                 matches!(node.kind(), NodeKind::Paragraph | NodeKind::TightParagraph);
             builder.leaf_allows_standalone = allow_standalone;
@@ -357,6 +472,7 @@ fn visit<'a, 'i>(
             let level = super::heading_level(info.level);
             let id = builder.alloc(BlockKind::Heading(level));
             builder.enter_leaf(id, BlockKind::Heading(level), LeafSink::Text, span.clone());
+            builder.reserve_simple_leaf(node);
             builder.image_only = false;
             builder.cover_source(source, span);
             stack.push(Item::CloseLeaf {
@@ -383,6 +499,7 @@ fn visit<'a, 'i>(
             };
             let id = builder.alloc(kind);
             builder.enter_leaf(id, kind, LeafSink::Text, span.clone());
+            builder.reserve_simple_leaf(node);
             builder.image_only = false;
             if indented {
                 builder.set_extra(id, NodeExtra::IndentedCode);
@@ -413,6 +530,7 @@ fn visit<'a, 'i>(
                 builder.set_extra(id, extra);
             }
             builder.enter_leaf(id, BlockKind::MetadataBlock, LeafSink::Text, span);
+            builder.reserve_simple_leaf(node);
             builder.image_only = false;
             stack.push(Item::CloseLeaf {
                 allow_standalone: false,
@@ -864,15 +982,12 @@ fn leading_blanks(source: &str, range: Range<usize>, alert: bool) -> usize {
     let Some(region) = source.get(range) else {
         return 0;
     };
-    let mut lines: Vec<&str> = region.split('\n').collect();
-    lines.pop();
-    if alert && !lines.is_empty() {
-        lines.remove(0);
+    let mut lines = region.split('\n');
+    lines.next_back();
+    if alert {
+        lines.next();
     }
-    lines
-        .into_iter()
-        .take_while(|line| blank_in_container(line))
-        .count()
+    lines.take_while(|line| blank_in_container(line)).count()
 }
 
 fn trailing_blanks(source: &str, range: Range<usize>, previous_terminated: bool) -> usize {
@@ -882,15 +997,14 @@ fn trailing_blanks(source: &str, range: Range<usize>, previous_terminated: bool)
     if region.is_empty() {
         return 0;
     }
-    let mut lines: Vec<&str> = region.split('\n').collect();
+    let mut lines = region.split('\n');
     if region.ends_with('\n') {
-        lines.pop();
+        lines.next_back();
     }
-    if !previous_terminated && lines.first().is_some_and(|line| line.is_empty()) {
-        lines.remove(0);
+    if !previous_terminated && region.starts_with('\n') {
+        lines.next();
     }
     lines
-        .into_iter()
         .rev()
         .take_while(|line| blank_in_container(line))
         .count()
@@ -915,16 +1029,14 @@ fn last_content_end(source: &str, range: &Range<usize>) -> usize {
     let Some(region) = source.get(range.clone()) else {
         return range.start;
     };
-    let mut at = range.start;
-    let mut end = range.start;
-    for line in region.split('\n') {
-        let line_end = at + line.len();
+    let mut end = range.end;
+    for line in region.rsplit('\n') {
         if !blank_in_container(line) {
-            end = line_end;
+            return end;
         }
-        at = line_end + 1;
+        end = end.saturating_sub(line.len() + 1);
     }
-    end
+    range.start
 }
 
 fn ends_with_a_list(node: &NodeRef<'_, '_>) -> bool {
@@ -958,47 +1070,37 @@ fn innermost_trailing_item<'a, 'i>(
 
 fn item_trailing_blanks(source: &str, range: Range<usize>, indent: usize, floor: usize) -> usize {
     let end = last_content_end(source, &range).max(floor);
-    scan_trailing_blanks(&item_blank_lines(source, end, range.end), indent)
+    scan_trailing_blanks(item_blank_lines(source, end, range.end).rev(), indent)
 }
 
 fn item_claimed_trailing_blanks(source: &str, range: Range<usize>, indent: usize) -> usize {
     let end = last_content_end(source, &range);
-    let mut lines = item_blank_lines(source, end, range.end);
-    while lines
-        .last()
-        .is_some_and(|line| blank_line_width(line) == Some(0))
-    {
-        lines.pop();
-    }
-    scan_trailing_blanks(&lines, indent)
+    let lines = item_blank_lines(source, end, range.end)
+        .rev()
+        .skip_while(|line| blank_line_width(line) == Some(0));
+    scan_trailing_blanks(lines, indent)
 }
 
-fn item_blank_lines(source: &str, start: usize, end: usize) -> Vec<&str> {
-    let Some(region) = source.get(start..end) else {
-        return Vec::new();
-    };
-    if region.is_empty() {
-        return Vec::new();
+fn item_blank_lines(
+    source: &str,
+    start: usize,
+    end: usize,
+) -> impl DoubleEndedIterator<Item = &str> {
+    let region = source.get(start..end).unwrap_or("");
+    let mut lines = region.split('\n');
+    if region.is_empty() || region.ends_with('\n') {
+        lines.next_back();
     }
-    let mut lines: Vec<&str> = region.split('\n').collect();
-    if region.ends_with('\n') {
-        lines.pop();
-    }
-    if !ends_with_newline(source, start) && lines.first().is_some_and(|line| line.is_empty()) {
-        lines.remove(0);
+    if !ends_with_newline(source, start) && region.starts_with('\n') {
+        lines.next();
     }
     lines
 }
 
-fn scan_trailing_blanks(lines: &[&str], indent: usize) -> usize {
-    let mut count = 0usize;
-    for line in lines.iter().rev() {
-        match blank_line_width(line) {
-            Some(width) if width >= indent => count += 1,
-            _ => break,
-        }
-    }
-    count
+fn scan_trailing_blanks<'a>(lines: impl Iterator<Item = &'a str>, indent: usize) -> usize {
+    lines
+        .take_while(|line| blank_line_width(line).is_some_and(|width| width >= indent))
+        .count()
 }
 
 fn item_last_child_end(item: &NodeRef<'_, '_>) -> usize {
@@ -1015,15 +1117,14 @@ fn gap_blanks(source: &str, range: Range<usize>, previous_terminated: bool) -> u
     if region.is_empty() {
         return 0;
     }
-    let mut lines: Vec<&str> = region.split('\n').collect();
-    lines.pop();
-    if !previous_terminated && lines.first().is_some_and(|line| line.is_empty()) {
-        lines.remove(0);
+    let mut lines = region.split('\n');
+    // Only terminated lines belong to this gap; the final fragment belongs
+    // to the next block. Keep the scan allocation-free for every sibling pair.
+    lines.next_back();
+    if !previous_terminated && region.starts_with('\n') {
+        lines.next();
     }
-    lines
-        .into_iter()
-        .take_while(|line| blank_in_container(line))
-        .count()
+    lines.take_while(|line| blank_in_container(line)).count()
 }
 
 fn ends_with_newline(source: &str, end: usize) -> bool {
@@ -1037,18 +1138,7 @@ fn content_end(source: &str, child: &NodeRef<'_, '_>) -> Option<usize> {
     ) {
         return None;
     }
-    let span = child.span();
-    let region = source.get(span.clone())?;
-    let mut at = span.start;
-    let mut end = span.start;
-    for line in region.split('\n') {
-        let line_end = at + line.len();
-        if !blank_in_container(line) {
-            end = line_end;
-        }
-        at = line_end + 1;
-    }
-    Some(end)
+    Some(last_content_end(source, &child.span()))
 }
 
 fn container_gaps(source: &str, node: &NodeRef<'_, '_>, alert: bool) -> Vec<usize> {
@@ -1066,31 +1156,33 @@ fn root_gaps(source: &str, root: &NodeRef<'_, '_>) -> Vec<usize> {
 }
 
 fn gaps_for(source: &str, node: &NodeRef<'_, '_>, span: Range<usize>, alert: bool) -> Vec<usize> {
-    let children: Vec<NodeRef<'_, '_>> = node.children().collect();
-    if children.is_empty() {
+    let mut children = node.children();
+    let Some(mut previous) = children.next() else {
         return vec![blank_paragraphs_of_a_run(leading_blanks(
             source, span, alert,
         ))];
-    }
-    let kids: Vec<Range<usize>> = children.iter().map(|child| child.span()).collect();
-    let mut gaps = Vec::with_capacity(kids.len() + 1);
+    };
+    let mut gaps = Vec::new();
     gaps.push(blank_paragraphs_of_a_run(leading_blanks(
         source,
-        span.start..kids[0].start,
+        span.start..previous.span().start,
         alert,
     )));
-    for (index, pair) in kids.windows(2).enumerate() {
-        let end = content_end(source, &children[index]).unwrap_or(pair[0].end);
-        let claimed = claimed_trailing_blanks(source, &children[index]);
-        let count = gap_blanks(source, end..pair[1].start, ends_with_newline(source, end)) + 1;
+    for child in children {
+        let end = content_end(source, &previous).unwrap_or(previous.span().end);
+        let claimed = claimed_trailing_blanks(source, &previous);
+        let count = gap_blanks(
+            source,
+            end..child.span().start,
+            ends_with_newline(source, end),
+        ) + 1;
         gaps.push(blank_paragraphs_between_blocks(
             count.saturating_sub(claimed),
         ));
+        previous = child;
     }
-    let last = kids[kids.len() - 1].end;
-    let last_child = &children[children.len() - 1];
-    let last = content_end(source, last_child).unwrap_or(last);
-    let claimed = claimed_trailing_blanks(source, last_child);
+    let last = content_end(source, &previous).unwrap_or(previous.span().end);
+    let claimed = claimed_trailing_blanks(source, &previous);
     let trailing = trailing_blanks(source, last..span.end, ends_with_newline(source, last));
     gaps.push(blank_paragraphs_of_a_run(
         trailing.saturating_sub(claimed) + 1,
@@ -1130,8 +1222,8 @@ impl Builder {
         let Some(node) = self.arena.get(closed) else {
             return;
         };
-        let kids: Vec<crate::document::arena::NodeId> = self.arena.children(closed).collect();
-        if kids.is_empty() {
+        let mut next = node.first_child;
+        if next.is_none() {
             if !is_root && !hosts_a_caret(node.kind) {
                 return;
             }
@@ -1143,15 +1235,21 @@ impl Builder {
             }
             return;
         }
+        if gaps.iter().all(|count| *count == 0) {
+            return;
+        }
         let mut anchor = None;
-        for (index, kid) in kids.iter().enumerate() {
+        let mut index = 0;
+        while let Some(kid) = next {
+            next = self.arena.get(kid).and_then(|n| n.next_sibling);
             let count = gaps.get(index).copied().unwrap_or(0);
             for _ in 0..count {
                 anchor = Some(self.synthesize_blank_paragraph(source, closed, anchor));
             }
-            anchor = Some(*kid);
+            anchor = Some(kid);
+            index += 1;
         }
-        let count = gaps.get(kids.len()).copied().unwrap_or(0);
+        let count = gaps.get(index).copied().unwrap_or(0);
         for _ in 0..count {
             anchor = Some(self.synthesize_blank_paragraph(source, closed, anchor));
         }
@@ -1164,7 +1262,7 @@ impl Builder {
         let Some(closed) = self.parents.last().copied() else {
             return;
         };
-        let mut anchor = self.arena.children(closed).last();
+        let mut anchor = self.arena.get(closed).and_then(|n| n.last_child);
         for _ in 0..count {
             anchor = Some(self.synthesize_blank_paragraph(source, closed, anchor));
         }
@@ -1196,16 +1294,112 @@ impl Builder {
         }
         self.cover_floor = None;
         self.leaf_allows_standalone = false;
-        self.current_leaf = Some(LeafCtx {
+        let mut leaf = self.spare_leaf.take().unwrap_or(LeafCtx {
             id,
             kind,
-            node_span,
+            node_span: 0..0,
             sink,
             html: String::new(),
             source_ranges: Vec::new(),
             constructs: Vec::new(),
             log: Vec::new(),
         });
+        leaf.id = id;
+        leaf.kind = kind;
+        leaf.node_span = node_span;
+        leaf.sink = sink;
+        self.current_leaf = Some(leaf);
+    }
+
+    fn recycle_leaf(&mut self, mut leaf: LeafCtx) {
+        fn clear_bounded<T>(buffer: &mut Vec<T>) {
+            if buffer.capacity() > 4096 {
+                *buffer = Vec::new();
+            } else {
+                buffer.clear();
+            }
+        }
+        clear_bounded(&mut leaf.source_ranges);
+        clear_bounded(&mut leaf.constructs);
+        clear_bounded(&mut leaf.log);
+        if leaf.html.capacity() > 64 * 1024 {
+            leaf.html = String::new();
+        } else {
+            leaf.html.clear();
+        }
+        self.spare_leaf = Some(leaf);
+    }
+
+    fn try_plain_leaf(
+        &mut self,
+        source: &str,
+        node: NodeRef<'_, '_>,
+        ctx: InlineCtx,
+        id: crate::document::arena::NodeId,
+        allow_standalone: bool,
+    ) -> bool {
+        if ctx.link.is_some() || self.math_continuation || self.math_seam_lead || self.in_image != 0
+        {
+            return false;
+        }
+        let Some(child) = node.first_child() else {
+            return false;
+        };
+        if child.next_sibling().is_some()
+            || !matches!(
+                child.kind(),
+                NodeKind::Text {
+                    backslash_escaped: false
+                }
+            )
+        {
+            return false;
+        }
+        let text = child.text().unwrap_or("");
+        let span = child.span();
+        if text.is_empty()
+            || text.contains(['\n', '\r'])
+            || source.get(span.clone()) != Some(text)
+            || (span.start > 0 && source.as_bytes()[span.start - 1] == b'\\')
+        {
+            return false;
+        }
+        let range = span.start as u32..span.end as u32;
+        self.texts.set_leaf(
+            id.text_id(),
+            crate::document::text::LeafText::plain_source(text, range, ctx.marks),
+        );
+        if let Some(node) = self.arena.get_mut(id) {
+            node.text = Some(id.text_id());
+        }
+        self.cover_floor = None;
+        self.leaf_allows_standalone = allow_standalone;
+        self.image_only = false;
+        self.image_count = 0;
+        self.pending_image_dest = None;
+        self.attach(id);
+        self.record_initial_leaf(id);
+        true
+    }
+
+    fn reserve_simple_leaf(&mut self, node: NodeRef<'_, '_>) {
+        let Some(child) = node.first_child() else {
+            return;
+        };
+        if child.next_sibling().is_some()
+            || !matches!(child.kind(), NodeKind::Text { .. } | NodeKind::TextOwned)
+        {
+            return;
+        }
+        let Some(id) = self.current_leaf.as_ref().map(|leaf| leaf.id) else {
+            return;
+        };
+        if let Some(leaf) = self.texts.get_mut(id.text_id()) {
+            // The common one-piece leaf should not grow to four entries and
+            // then reallocate again when the loader shrinks its storage.
+            leaf.pieces.reserve_exact(1);
+            leaf.snapshot_mut().runs.reserve_exact(1);
+        }
     }
 
     pub(super) fn leave_text_leaf(&mut self, source: &str, allow_standalone: bool) {
@@ -1218,12 +1412,16 @@ impl Builder {
                 let parent = *self.parents.last().expect("parent");
                 self.leave_html_leaf(source, &mut leaf);
                 self.arena.append_child(parent, leaf.id);
+                self.record_initial_leaf(leaf.id);
+                self.recycle_leaf(leaf);
                 return;
             }
             LeafSink::Raw => {
                 let parent = *self.parents.last().expect("parent");
                 self.leave_raw_leaf(source, &mut leaf);
                 self.arena.append_child(parent, leaf.id);
+                self.record_initial_leaf(leaf.id);
+                self.recycle_leaf(leaf);
                 return;
             }
             LeafSink::Text => {}
@@ -1244,6 +1442,7 @@ impl Builder {
         if drop_empty && kind == BlockKind::Paragraph && extra == NodeExtra::None && empty {
             self.texts.clear_slot(leaf.id.index);
             self.arena.tombstone(leaf.id);
+            self.recycle_leaf(leaf);
             return;
         }
         if allow_standalone && self.image_only && self.image_count == 1 {
@@ -1256,15 +1455,14 @@ impl Builder {
         {
             l.trim_trailing_newline();
         }
-        if kind.is_text_leaf() {
-            crate::document::metrics::note_leaf();
-        }
         self.leave_leaf_ranges(source, &mut leaf);
         let parent = *self.parents.last().expect("parent");
         self.arena.append_child(parent, leaf.id);
+        self.record_initial_leaf(leaf.id);
         self.image_only = false;
         self.image_count = 0;
         self.pending_image_dest = None;
+        self.recycle_leaf(leaf);
     }
 
     fn standalone_image(&mut self, source: &str, leaf: &mut LeafCtx, kind: BlockKind) {

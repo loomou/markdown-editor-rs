@@ -143,7 +143,7 @@ fn delete_across(
     let lists = super::list::lists_touching_span(doc, span);
     let first_table = super::table::cell_table(doc, first);
     let last_table = super::table::cell_table(doc, last);
-    let doomed = doomed_structures(doc, span, first, last, edges);
+    let doomed = doomed_structures(doc, first, last, edges);
     if let Some(table) = first_table
         && last_table.is_none()
         && let Some((table_start, table_end)) = super::table::table_end_cells(doc, table)
@@ -347,7 +347,7 @@ fn close_out_emptied_document(
 
 fn document_is_empty_except(doc: &Document, keep: BlockId) -> bool {
     let keep_id = doc.live_id(keep);
-    for id in doc.preorder() {
+    for id in doc.preorder_range(doc.root, None) {
         let Some(node) = doc.arena.get(id) else {
             continue;
         };
@@ -389,55 +389,45 @@ fn tables_in_span(doc: &Document, span: &[BlockId]) -> Vec<NodeId> {
     out
 }
 
-fn doomed_structures(
-    doc: &Document,
-    _span: &[BlockId],
-    first: BlockId,
-    last: BlockId,
-    edges: Edges,
-) -> Vec<NodeId> {
-    let Some(first_id) = doc.live_id(first) else {
+fn doomed_structures(doc: &Document, first: BlockId, last: BlockId, edges: Edges) -> Vec<NodeId> {
+    if !in_tree(doc, first) || !in_tree(doc, last) {
+        return Vec::new();
+    }
+    let (Some(mut start), Some(last)) = (doc.live_id(first), doc.live_id(last)) else {
         return Vec::new();
     };
-    let mut first_index = None;
-    let mut last_index = None;
-    let mut seen = 0usize;
-    for id in doc.preorder() {
-        let Some(node) = doc.arena.get(id) else {
-            continue;
-        };
-        if node.kind.is_text_leaf() {
-            if id == first_id {
-                first_index = Some(seen);
-            }
-            if id.index == last {
-                last_index = Some(seen);
-            }
-            seen += 1;
-        }
-    }
-    let (Some(lo), Some(hi)) = (first_index, last_index) else {
+    if !doc.arena.get(start).is_some_and(|n| n.kind.is_text_leaf())
+        || !doc.arena.get(last).is_some_and(|n| n.kind.is_text_leaf())
+    {
         return Vec::new();
-    };
-    let lo = if edges.top { lo } else { lo + 1 };
-    let hi = if edges.bottom { hi + 1 } else { hi };
-    let mut seen = 0usize;
-    let mut doomed: Vec<NodeId> = Vec::new();
-    for id in doc.preorder() {
-        let Some(node) = doc.arena.get(id) else {
-            continue;
-        };
-        if node.kind.is_text_leaf() {
-            seen += 1;
-        } else if seen >= lo
-            && seen <= hi
-            && matches!(node.kind, crate::block::BlockKind::ThematicBreak)
-            && node.parent.is_some()
-        {
-            doomed.push(id);
+    }
+    // A textless endpoint includes the gap before/after its nearest leaf.
+    // Walk only that boundary gap and the selected interval, preserving the
+    // old leaf-rank semantics without constructing either full preorder list.
+    if edges.top {
+        while let Some(previous) = doc.preorder_prev(start) {
+            if doc
+                .arena
+                .get(previous)
+                .is_some_and(|n| n.kind.is_text_leaf())
+            {
+                break;
+            }
+            start = previous;
         }
     }
-    doomed
+    let end = if edges.bottom {
+        doc.next_text_leaf(last)
+    } else {
+        Some(last)
+    };
+    doc.preorder_range(start, end)
+        .filter(|&id| {
+            doc.arena
+                .get(id)
+                .is_some_and(|node| node.kind == BlockKind::ThematicBreak && node.parent.is_some())
+        })
+        .collect()
 }
 
 fn detach_structures(doc: &mut Document, doomed: &[NodeId]) {
@@ -507,7 +497,7 @@ fn clear_leaf(doc: &mut Document, block: BlockId) {
     }
 }
 
-fn in_tree(doc: &Document, block: BlockId) -> bool {
+pub(super) fn in_tree(doc: &Document, block: BlockId) -> bool {
     let Some(mut id) = doc.live_id(block) else {
         return false;
     };
@@ -572,3 +562,7 @@ pub(super) fn insert_span(sel: Sel) -> (BlockId, Range<usize>) {
 pub(super) fn clear_same_block_span(doc: &mut Document, sel: Sel) -> Caret {
     delete_sel(doc, sel).unwrap_or(sel.head)
 }
+
+#[cfg(test)]
+#[path = "tests/span_range.rs"]
+mod range_tests;

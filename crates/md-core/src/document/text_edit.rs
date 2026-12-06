@@ -72,7 +72,6 @@ impl Document {
                 source.as_str()
             };
             let parse_source = bind::with_definitions(stripped, &defs);
-            crate::document::metrics::note_parser();
             let parsed = pulldown_cmark::Parsed::inline_only(
                 parse_source.as_ref(),
                 super::sanitized_editor_options(),
@@ -181,7 +180,7 @@ impl Document {
                 .unwrap_or(false);
         if let Some(leaf) = self.texts.get_mut(id.text_id()) {
             leaf.set_projected(display, source, runs, constructs);
-            leaf.s2d = s2d;
+            leaf.s2d = s2d.into();
             if header_cell {
                 let snapshot = leaf.snapshot_mut();
                 for run in &mut snapshot.runs {
@@ -242,7 +241,7 @@ impl Document {
         }
         let mut display = frag.display(cell).to_string();
         let mut runs = self.remap_runs(&frag, cell);
-        let frag_s2d = frag.collapsed_s2d(cell);
+        let frag_s2d = super::offset_map::OffsetAccess::to_vec(&frag.collapsed_s2d(cell));
         let core_len = display.len();
         let mut padded = String::with_capacity(source.len() + core_len);
         padded.push_str(&" ".repeat(lead));
@@ -371,7 +370,7 @@ impl Document {
     fn display_range_to_source(
         display_len: usize,
         source_len: usize,
-        s2d: &[usize],
+        s2d: &super::offset_map::OffsetMap,
         start: usize,
         end: usize,
         leading_construct: bool,
@@ -526,7 +525,6 @@ impl Document {
 
         let defs = std::sync::Arc::clone(&self.reference_definitions);
         let parse_source = bind::with_definitions(&source, &defs);
-        crate::document::metrics::note_parser();
         let parsed = pulldown_cmark::Parsed::inline_only(
             parse_source.as_ref(),
             super::sanitized_editor_options(),
@@ -555,7 +553,7 @@ impl Document {
         let s2d = bind::identity_map(source.len());
         if let Some(leaf) = self.texts.get_mut(id.text_id()) {
             leaf.set_projected(display, source, runs, constructs);
-            leaf.s2d = s2d;
+            leaf.s2d = s2d.into();
         }
         let new_revision = self.bump_content(id);
         let mut changes = vec![DocChange::text(

@@ -116,10 +116,16 @@ impl Document {
                         frag.texts
                             .get(frag_leaf.text_id())
                             .map(|t| t.s2d.clone())
-                            .unwrap_or_else(|| bind::identity_map(s2d_len)),
+                            .unwrap_or_else(|| super::offset_map::OffsetMap::identity(s2d_len)),
                     )
                 })
-                .unwrap_or_else(|| (text.clone(), Vec::new(), bind::identity_map(s2d_len)));
+                .unwrap_or_else(|| {
+                    (
+                        text.clone(),
+                        Vec::new(),
+                        super::offset_map::OffsetMap::identity(s2d_len),
+                    )
+                });
             if let Some(t) = self.texts.get_mut(leaf.text_id()) {
                 t.set_projected(projected.0, text, projected.1, None);
                 t.s2d = projected.2;
@@ -237,7 +243,8 @@ impl Document {
             caret_src = grafted.1;
             if consumes_blank {
                 self.arena.detach(id);
-                self.texts.clear_slot(id.index);
+                // History can resurrect this paragraph and replay the selection
+                // deletion into it. Keep its text slot until normal reclamation.
                 self.arena.tombstone(id);
                 changes.push(DocChange::TreeSpliced {
                     parent,

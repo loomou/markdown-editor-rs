@@ -6,7 +6,7 @@ use super::{Document, bind, write};
 use crate::block::{BlockId, BlockKind, NodeExtra, TextEditStrategy};
 use crate::inline::{InlineMarks, InlineRun, covering_runs};
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 #[derive(Default)]
@@ -36,7 +36,10 @@ impl Document {
         if !is_leaf(anchor_id) || !is_leaf(head_id) {
             return String::new();
         }
-        let (lo, hi, from, to) = match self.cmp_reading_order(anchor.block, sel.head.block) {
+        let (lo, hi, from, to) = match self
+            .range_order_compare(anchor_id, head_id)
+            .unwrap_or_else(|| anchor.block.cmp(&sel.head.block))
+        {
             Ordering::Less => (anchor, sel.head, anchor.offset, sel.head.offset),
             Ordering::Greater => (sel.head, anchor, sel.head.offset, anchor.offset),
             Ordering::Equal => {
@@ -105,18 +108,29 @@ impl Document {
         if deps.footnotes.is_empty() {
             return out;
         }
-        let defs: Vec<(String, NodeId)> = self
-            .preorder()
-            .into_iter()
-            .filter_map(|id| {
-                if self.arena.get(id)?.kind != BlockKind::FootnoteDefinition {
-                    return None;
-                }
-                let intern = self.extra(id).footnote_label()?;
-                let label = self.footnote_label(intern)?;
-                Some((label.to_string(), id))
-            })
-            .collect();
+        // Keep only definitions, without allocating a whole-document order or
+        // cloning every label. Rebuild from live nodes so direct arena changes
+        // and edits to definitions cannot leave a cached lookup stale.
+        let mut defs = HashMap::new();
+        let mut pending = vec![self.root];
+        while let Some(id) = pending.pop() {
+            let Some(node) = self.arena.get(id) else {
+                continue;
+            };
+            if let Some(sibling) = node.next_sibling {
+                pending.push(sibling);
+            }
+            if let Some(child) = node.first_child {
+                pending.push(child);
+            }
+            if node.kind == BlockKind::FootnoteDefinition
+                && let Some(intern) = node.extra.footnote_label()
+                && let Some(label) = self.footnote_label(intern)
+            {
+                // The first definition in document order wins, as before.
+                defs.entry(label).or_insert(id);
+            }
+        }
         let mut queue: Vec<String> = deps.footnotes.clone();
         deps.footnotes.clear();
         let mut visited: HashSet<String> = HashSet::new();
@@ -125,7 +139,7 @@ impl Document {
             if !visited.insert(label.clone()) {
                 continue;
             }
-            let Some((_, def)) = defs.iter().find(|(l, _)| *l == label) else {
+            let Some(def) = defs.get(label.as_str()) else {
                 continue;
             };
             if deps.promoted_footnotes.contains(def) {
@@ -222,59 +236,43 @@ impl Document {
             return out;
         };
         let multi = lo_id != hi_id;
-        let rules = self.rules_between(lo_id, hi_id);
-        let mut next_rule = 0;
         let mut group: Option<(NodeId, u64)> = None;
-        let mut jumped_container: Option<NodeId> = None;
         let mut skipped = 0usize;
         let mut cur = lo_id;
         loop {
-            if self.cmp_reading_order(cur.index, hi.block) == Ordering::Greater {
-                break;
-            }
-            while next_rule < rules.len()
-                && self.cmp_reading_order(rules[next_rule].0.index, cur.index) != Ordering::Greater
-            {
-                let (_, rule) = rules[next_rule];
-                let skip = jumped_container.is_some_and(|item| self.descends_from(rule, item));
-                if !skip {
-                    let mut piece = String::new();
-                    write::write_node(self, rule, &mut piece);
-                    push_piece(&mut out, &piece, true, &mut skipped);
-                }
-                next_rule += 1;
-            }
-            jumped_container = None;
             let len = self.caret_text(cur).len();
             let start = if cur == lo_id { from.min(len) } else { 0 };
             let end = if cur == hi_id { to.min(len) } else { len };
             let whole = start == 0 && end == len && (len > 0 || multi);
-            if whole && let Some(def) = self.covered_footnote(cur, hi.block, to) {
+            let node = self.arena.get(cur).expect("live selected leaf");
+            let kind = node.kind;
+            let nested = whole && node.parent.is_some_and(|parent| parent != self.root);
+            if nested && let Some(def) = self.covered_footnote(cur, hi.block, to) {
                 let mut piece = String::new();
                 write::write_node(self, def, &mut piece);
                 self.collect_subtree_deps(def, &mut deps.footnotes, &mut deps.links);
                 push_piece(&mut out, &piece, true, &mut skipped);
                 deps.promoted_footnotes.push(def);
-                jumped_container = Some(def);
-                let Some(next) = self.leaf_after_container(cur, def) else {
+                let Some(next) = self.copy_after_container(def, hi_id, &mut out, &mut skipped)
+                else {
                     break;
                 };
                 cur = next;
                 continue;
             }
-            if whole && let Some(quote) = self.covered_quote(cur, hi.block, to) {
+            if nested && let Some(quote) = self.covered_quote(cur, hi.block, to) {
                 let mut piece = String::new();
                 write::write_node(self, quote, &mut piece);
                 self.collect_subtree_deps(quote, &mut deps.footnotes, &mut deps.links);
                 push_piece(&mut out, &piece, true, &mut skipped);
-                jumped_container = Some(quote);
-                let Some(next) = self.leaf_after_container(cur, quote) else {
+                let Some(next) = self.copy_after_container(quote, hi_id, &mut out, &mut skipped)
+                else {
                     break;
                 };
                 cur = next;
                 continue;
             }
-            if whole && let Some(item) = self.covered_item(cur, hi.block, to) {
+            if nested && let Some(item) = self.covered_item(cur, hi.block, to) {
                 let list = self.arena.get(item).and_then(|n| n.parent);
                 let extra = list.map(|l| self.extra(l)).unwrap_or(NodeExtra::None);
                 let continuing = matches!(group, Some((g, _)) if Some(g) == list);
@@ -287,35 +285,38 @@ impl Document {
                 self.collect_subtree_deps(item, &mut deps.footnotes, &mut deps.links);
                 push_piece(&mut out, &piece, !continuing, &mut skipped);
                 group = list.map(|l| (l, num));
-                jumped_container = Some(item);
-                let Some(next) = self.leaf_after_container(cur, item) else {
+                let Some(next) = self.copy_after_container(item, hi_id, &mut out, &mut skipped)
+                else {
                     break;
                 };
                 cur = next;
                 continue;
             }
-            if whole && let Some(table) = self.covered_table(cur, hi.block, to) {
+            if nested && let Some(table) = self.covered_table(cur, hi.block, to) {
                 let mut piece = String::new();
                 write::write_node(self, table, &mut piece);
                 self.collect_subtree_deps(table, &mut deps.footnotes, &mut deps.links);
                 let piece = piece.trim_end_matches(['\n', '\r']);
                 push_piece(&mut out, piece, true, &mut skipped);
-                jumped_container = Some(table);
-                let Some(next) = self.leaf_after_container(cur, table) else {
+                let Some(next) = self.copy_after_container(table, hi_id, &mut out, &mut skipped)
+                else {
                     break;
                 };
                 cur = next;
                 continue;
             }
             group = None;
-            if whole
-                && self
-                    .arena
-                    .get(cur)
-                    .is_some_and(|n| n.kind != BlockKind::TableCell)
-            {
-                let mut piece = String::new();
-                write::write_node(self, cur, &mut piece);
+            if whole && kind != BlockKind::TableCell {
+                // A standalone paragraph has no prefix. Use the same escaping
+                // as the general writer without allocating its traversal stack
+                // and copying the finished paragraph into another temporary.
+                let piece = if kind == BlockKind::Paragraph {
+                    write::paragraph_export(self, cur)
+                } else {
+                    let mut piece = String::new();
+                    write::write_node(self, cur, &mut piece);
+                    piece
+                };
                 self.collect_leaf_deps(cur, &mut deps.footnotes, &mut deps.links);
                 push_piece(&mut out, &piece, true, &mut skipped);
             } else {
@@ -325,7 +326,7 @@ impl Document {
             if cur == hi_id {
                 break;
             }
-            let Some(next) = self.next_text_leaf(cur) else {
+            let Some(next) = self.copy_next_leaf(cur, &mut out, &mut skipped) else {
                 break;
             };
             cur = next;
@@ -333,33 +334,27 @@ impl Document {
         out
     }
 
-    fn rules_between(&self, lo: NodeId, hi: NodeId) -> Vec<(NodeId, NodeId)> {
-        if lo == hi {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        let mut pending: Vec<NodeId> = Vec::new();
-        let mut cur = self.preorder_next(lo);
+    /// Emit intervening rules while finding the next leaf. A promoted container
+    /// is already serialized in full, so advance past its entire subtree.
+    fn copy_next_leaf(
+        &self,
+        after: NodeId,
+        out: &mut String,
+        skipped: &mut usize,
+    ) -> Option<NodeId> {
+        let mut cur = self.preorder_after(after);
         while let Some(id) = cur {
-            if id == hi {
-                for rule in pending.drain(..) {
-                    out.push((hi, rule));
-                }
-                break;
-            }
-            let Some(node) = self.arena.get(id) else {
-                break;
-            };
+            let node = self.arena.get(id)?;
             if node.kind.is_text_leaf() {
-                for rule in pending.drain(..) {
-                    out.push((id, rule));
-                }
+                return Some(id);
             } else if node.kind == BlockKind::ThematicBreak {
-                pending.push(id);
+                let mut piece = String::new();
+                write::write_node(self, id, &mut piece);
+                push_piece(out, &piece, true, skipped);
             }
             cur = self.preorder_next(id);
         }
-        out
+        None
     }
 
     fn descends_from(&self, id: NodeId, ancestor: NodeId) -> bool {
@@ -396,12 +391,17 @@ impl Document {
         }
     }
 
-    fn leaf_after_container(&self, from: NodeId, container: NodeId) -> Option<NodeId> {
-        let mut cur = self.next_text_leaf(from)?;
-        while self.descends_from(cur, container) {
-            cur = self.next_text_leaf(cur)?;
+    fn copy_after_container(
+        &self,
+        container: NodeId,
+        hi: NodeId,
+        out: &mut String,
+        skipped: &mut usize,
+    ) -> Option<NodeId> {
+        if self.descends_from(hi, container) {
+            return None;
         }
-        Some(cur)
+        self.copy_next_leaf(container, out, skipped)
     }
 
     fn covered_quote(&self, leaf: NodeId, hi: BlockId, to: usize) -> Option<NodeId> {

@@ -1,4 +1,5 @@
 use super::Document;
+use super::arena::replay::{ReplayArena, ReplayOverlay};
 use super::arena::{DocumentArena, NodeId};
 use super::change::{ChangeSet, DocChange};
 use crate::block::{BlockKind, TextEditStrategy};
@@ -52,18 +53,28 @@ impl<'a> Keep<'a> {
 }
 
 trait SpliceHost {
-    fn arena(&mut self) -> &mut DocumentArena;
+    type Arena: ReplayArena;
+    fn arena(&mut self) -> &mut Self::Arena;
     fn on_resurrect(&mut self, _id: NodeId) {}
     fn on_spliced(&mut self, _parent: NodeId) {}
 }
 
 impl SpliceHost for DocumentArena {
+    type Arena = DocumentArena;
     fn arena(&mut self) -> &mut DocumentArena {
         self
     }
 }
 
+impl SpliceHost for ReplayOverlay<'_> {
+    type Arena = Self;
+    fn arena(&mut self) -> &mut Self {
+        self
+    }
+}
+
 impl SpliceHost for Document {
+    type Arena = DocumentArena;
     fn arena(&mut self) -> &mut DocumentArena {
         &mut self.arena
     }
@@ -202,7 +213,7 @@ impl Document {
     }
 
     fn preflight_tree_splices(&self, cs: &ChangeSet) -> bool {
-        let mut arena = self.arena.clone();
+        let mut arena = ReplayOverlay::new(&self.arena);
         let view = LaterView::new(&cs.changes);
         for (index, change) in cs.changes.iter().enumerate() {
             let DocChange::TreeSpliced {
@@ -300,7 +311,7 @@ fn splice_tree<C: SpliceHost>(
     inserted_all
 }
 
-fn is_under(arena: &DocumentArena, id: NodeId, root: NodeId) -> bool {
+fn is_under(arena: &impl ReplayArena, id: NodeId, root: NodeId) -> bool {
     if id == root {
         return true;
     }
@@ -314,7 +325,7 @@ fn is_under(arena: &DocumentArena, id: NodeId, root: NodeId) -> bool {
     false
 }
 
-fn collect_descendants(arena: &DocumentArena, id: NodeId, out: &mut HashSet<NodeId>) {
+fn collect_descendants(arena: &impl ReplayArena, id: NodeId, out: &mut HashSet<NodeId>) {
     let mut stack = vec![id];
     while let Some(id) = stack.pop() {
         if out.insert(id) {
@@ -323,7 +334,7 @@ fn collect_descendants(arena: &DocumentArena, id: NodeId, out: &mut HashSet<Node
     }
 }
 
-fn snapshot_dying(arena: &mut DocumentArena, id: NodeId, keep: &Keep<'_>) {
+fn snapshot_dying(arena: &mut impl ReplayArena, id: NodeId, keep: &Keep<'_>) {
     let mut stack = vec![id];
     while let Some(id) = stack.pop() {
         if keep.contains(id) {
@@ -369,7 +380,7 @@ fn resurrect_tree<C: SpliceHost>(ctx: &mut C, id: NodeId) {
     }
 }
 
-fn collect_children(arena: &DocumentArena, id: NodeId) -> Vec<NodeId> {
+fn collect_children(arena: &impl ReplayArena, id: NodeId) -> Vec<NodeId> {
     let Some(node) = arena.get(id) else {
         return Vec::new();
     };
@@ -410,7 +421,7 @@ fn collect_children(arena: &DocumentArena, id: NodeId) -> Vec<NodeId> {
     fwd
 }
 
-fn child_belongs(arena: &DocumentArena, id: NodeId, child: NodeId) -> bool {
+fn child_belongs(arena: &impl ReplayArena, id: NodeId, child: NodeId) -> bool {
     if arena.get(child).is_some() {
         return true;
     }
@@ -419,7 +430,7 @@ fn child_belongs(arena: &DocumentArena, id: NodeId, child: NodeId) -> bool {
         .is_some_and(|frozen| frozen.parent == Some(id))
 }
 
-fn tombstone_tree(arena: &mut DocumentArena, id: NodeId, keep: &Keep<'_>) {
+fn tombstone_tree(arena: &mut impl ReplayArena, id: NodeId, keep: &Keep<'_>) {
     let mut stack = vec![(id, false)];
     while let Some((id, visited)) = stack.pop() {
         if keep.contains(id) {
@@ -537,6 +548,147 @@ mod tests {
             doc.arena.get(paragraphs[1]).and_then(|node| node.parent),
             Some(quote)
         );
+    }
+
+    #[test]
+    fn a_late_preflight_failure_preserves_live_frozen_and_pending_state() {
+        let mut doc = load_markdown("a\n\nb\n\n> c\n>\n> d\n", editor_options());
+        let root = doc.root;
+        let children: Vec<_> = doc.arena.children(root).collect();
+        let before = doc.to_markdown();
+        let revision = doc.revision();
+        let epoch = doc.arena.structure_epoch();
+        let pending = format!("{:?}", doc.pending_changes());
+        let changes = ChangeSet {
+            before_revision: revision,
+            after_revision: revision + 1,
+            changes: vec![
+                DocChange::TreeSpliced {
+                    parent: root,
+                    before: None,
+                    removed: vec![children[0]],
+                    inserted: vec![],
+                },
+                DocChange::TreeSpliced {
+                    parent: root,
+                    before: Some(children[0]),
+                    removed: vec![],
+                    inserted: vec![children[1]],
+                },
+            ],
+        };
+        assert!(!doc.apply_changes(changes));
+        assert_eq!(doc.to_markdown(), before);
+        assert_eq!(doc.revision(), revision);
+        assert_eq!(doc.arena.structure_epoch(), epoch);
+        assert_eq!(format!("{:?}", doc.pending_changes()), pending);
+        assert_eq!(doc.arena.children(root).collect::<Vec<_>>(), children);
+        for node in children {
+            assert!(doc.arena.frozen_node(node).is_none());
+        }
+    }
+
+    #[test]
+    fn sparse_trial_matches_full_clone_through_removal_and_resurrection() {
+        use super::SpliceHost;
+        use crate::document::arena::replay::{ReplayArena, ReplayOverlay};
+        let doc = load_markdown(
+            &format!(
+                "{}\n> nested\n>\n> - a\n> - b\n",
+                "paragraph\n\n".repeat(128)
+            ),
+            editor_options(),
+        );
+        let root = doc.root;
+        let ids = doc.preorder();
+        let children: Vec<_> = doc.arena.children(root).collect();
+        let mut cloned = doc.arena.clone();
+        let mut sparse = ReplayOverlay::new(&doc.arena);
+        let mut rng = Rng(0x12AB_87C3_64D5);
+        let view = LaterView::new(&[]);
+        for step in 0..200 {
+            let child = if step % 3 == 0 {
+                *children.last().unwrap()
+            } else {
+                children[rng.next() as usize % children.len()]
+            };
+            let (removed, inserted) = if cloned.get(child).is_some() {
+                (vec![child], vec![])
+            } else {
+                (vec![], vec![child])
+            };
+            let a = splice_tree(
+                &mut cloned,
+                root,
+                None,
+                &removed,
+                &inserted,
+                &mut Keep::new(&view, 0),
+            );
+            let b = splice_tree(
+                &mut sparse,
+                root,
+                None,
+                &removed,
+                &inserted,
+                &mut Keep::new(&view, 0),
+            );
+            assert_eq!(a, b, "step {step}");
+            for &id in &ids {
+                assert_eq!(
+                    format!("{:?}", cloned.get(id)),
+                    format!("{:?}", sparse.get(id)),
+                    "live step={step} id={id:?}"
+                );
+                assert_eq!(
+                    format!("{:?}", cloned.node_any(id)),
+                    format!("{:?}", sparse.node_any(id)),
+                    "slot step={step} id={id:?}"
+                );
+                assert_eq!(
+                    format!("{:?}", cloned.frozen_node(id)),
+                    format!("{:?}", sparse.frozen_node(id)),
+                    "frozen step={step} id={id:?}"
+                );
+            }
+        }
+        // The shared host has no way to mutate the original through the trial.
+        let _ = sparse.arena();
+        assert_eq!(doc.arena.children(root).collect::<Vec<_>>(), children);
+    }
+
+    #[test]
+    fn small_splice_copies_only_its_local_slots() {
+        use crate::document::arena::replay::ReplayOverlay;
+        for size in [100, 10_000] {
+            let doc = load_markdown(&"paragraph\n\n".repeat(size), editor_options());
+            let root = doc.root;
+            let first = doc.arena.children(root).next().unwrap();
+            let mut trial = ReplayOverlay::new(&doc.arena);
+            let view = LaterView::new(&[]);
+            assert!(splice_tree(
+                &mut trial,
+                root,
+                None,
+                &[first],
+                &[],
+                &mut Keep::new(&view, 0)
+            ));
+            assert!(
+                trial.copied_slots() <= 3,
+                "size {size}: {} slots",
+                trial.copied_slots()
+            );
+            assert!(splice_tree(
+                &mut trial,
+                root,
+                None,
+                &[],
+                &[first],
+                &mut Keep::new(&view, 0)
+            ));
+            assert!(trial.copied_slots() <= 3);
+        }
     }
 
     struct Rng(u64);

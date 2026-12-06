@@ -37,6 +37,136 @@ fn empty_markdown_has_paragraph() {
 }
 
 #[test]
+fn plain_paragraphs_keep_unicode_source_offsets_when_edited() {
+    for source in ["€🙂 text\n", "- €🙂 text\n", "> €🙂 text\n"] {
+        let mut doc = load_markdown(source, editor_options());
+        let id = doc.live_id(doc.text_leaves()[0]).expect("leaf");
+        assert_eq!(doc.display(id), "€🙂 text");
+        assert_eq!(doc.leaf_source(id), "€🙂 text");
+        let leaf = doc.texts.get(id.text_id()).expect("text");
+        assert!(display_matches_pieces(&doc, leaf));
+        assert!(leaf.s2d.iter().eq(0..=leaf.display().len()));
+        assert_eq!(leaf.runs().len(), 1);
+        assert_eq!(
+            leaf.runs()[0].source_range,
+            Some(0.."€🙂 text".len() as u32)
+        );
+
+        let _ = doc.replace_text(id.index, "€".len().."€🙂".len(), "∑");
+        assert_eq!(doc.display(id), "€∑ text");
+        assert_eq!(doc.leaf_source(id), "€∑ text");
+    }
+}
+
+#[test]
+fn plain_table_cells_keep_header_marks_unicode_offsets_and_editing() {
+    use crate::inline::InlineMarks;
+    let source = "| €🙂 head | text |\n|:---|---:|\n| €🙂 body | plain |\n";
+    for prefix in ["", "> "] {
+        let source = source
+            .lines()
+            .map(|line| format!("{prefix}{line}\n"))
+            .collect::<String>();
+        let mut doc = load_markdown(&source, editor_options());
+        let cells: Vec<_> = doc
+            .text_leaves()
+            .into_iter()
+            .filter(|&id| doc.kind(id) == Some(crate::block::BlockKind::TableCell))
+            .collect();
+        assert_eq!(cells.len(), 4);
+        for (index, expected) in ["€🙂 head", "text", "€🙂 body", "plain"]
+            .into_iter()
+            .enumerate()
+        {
+            let id = doc.live_id(cells[index]).unwrap();
+            let leaf = doc.texts.get(id.text_id()).unwrap();
+            assert_eq!(leaf.display(), expected);
+            assert_eq!(doc.leaf_source(id), expected);
+            assert!(display_matches_pieces(&doc, leaf));
+            assert!(leaf.s2d.iter().eq(0..=expected.len()));
+            assert_eq!(leaf.runs().len(), 1);
+            assert_eq!(leaf.runs()[0].source_range, Some(0..expected.len() as u32));
+            assert_eq!(
+                leaf.runs()[0].marks,
+                if index < 2 {
+                    InlineMarks::STRONG
+                } else {
+                    InlineMarks::NONE
+                }
+            );
+        }
+        for cell in [cells[0], cells[2]] {
+            let _ = doc.replace_text(cell, "€".len().."€🙂".len(), "∑");
+        }
+        let serialized = doc.to_markdown();
+        let reloaded = load_markdown(&serialized, editor_options());
+        assert!(
+            reloaded
+                .text_leaves()
+                .iter()
+                .any(|&id| reloaded.text_of(id) == Some("€∑ head"))
+        );
+        assert!(
+            reloaded
+                .text_leaves()
+                .iter()
+                .any(|&id| reloaded.text_of(id) == Some("€∑ body"))
+        );
+    }
+}
+
+#[test]
+fn loaded_plain_snapshots_survive_edit_undo_redo_and_save() {
+    use crate::doc::Doc;
+    use crate::document::edit::{Caret, Command, Sel};
+    use crate::document::load_markdown_owned;
+
+    for source in [
+        "![before](a.png)\n\n€🙂 plain\n\n**rich** and &amp; text\n\n![after](b.png)\n",
+        "| €🙂 plain | **rich** |\n|---|---|\n| body | tail |\n",
+        "> - €🙂 plain\n> - **rich**\n\n$$x+y$$\n\nafter math\n",
+    ] {
+        let mut doc = Doc::new(load_markdown_owned(source.into(), editor_options()));
+        let block = doc
+            .text_leaves()
+            .into_iter()
+            .find(|&block| doc.text(block) == Some("€🙂 plain"))
+            .expect("plain leaf");
+        let id = doc.document.live_id(block).expect("live leaf");
+        let shared = doc.document.leaf_snapshot(id).expect("shared snapshot");
+        let original_runs = shared.runs.clone();
+        let original = doc.document.to_markdown();
+        let saved = doc.document.write_snapshot();
+
+        doc.apply(
+            Sel::collapsed(Caret {
+                block,
+                offset: "€🙂".len(),
+            }),
+            Command::Insert {
+                text: " edited".into(),
+            },
+        );
+        assert_eq!(doc.text(block), Some("€🙂 edited plain"));
+        let edited = doc.document.to_markdown();
+        let reloaded = load_markdown(&edited, editor_options());
+        assert!(
+            reloaded
+                .text_leaves()
+                .iter()
+                .any(|&block| { reloaded.text_of(block) == Some("€🙂 edited plain") })
+        );
+        doc.undo().expect("undo");
+        assert_eq!(doc.document.to_markdown(), original);
+        doc.redo().expect("redo");
+        assert_eq!(doc.document.to_markdown(), edited);
+        assert_eq!(shared.display, "€🙂 plain");
+        assert_eq!(shared.runs, original_runs);
+        assert_eq!(saved.to_markdown(), original);
+    }
+}
+
+#[test]
 fn phrasing_soft_break_is_newline() {
     let doc = load_markdown("hello\nworld\n", editor_options());
     let leaves = doc.text_leaves();
@@ -478,7 +608,18 @@ fn loose_colon_lines_do_not_wrap_a_leaf() {
 }
 
 #[test]
-fn load_shrinks_run_and_piece_capacity() {
+fn load_bounds_run_and_piece_capacity() {
+    fn assert_bounded<T>(values: &Vec<T>, block: u32) {
+        let spare = values.capacity() - values.len();
+        assert!(
+            spare == 0 || spare < values.len(),
+            "buffer has more spare slots than live entries on block {block}"
+        );
+        assert!(
+            spare * std::mem::size_of::<T>() < 4096,
+            "buffer retains at least 4 KiB of unused storage on block {block}"
+        );
+    }
     let doc = load_markdown(
         "**bold** *em* `code` ~~strike~~ [a](https://example.com)\n\nplain para\n",
         editor_options(),
@@ -488,16 +629,8 @@ fn load_shrinks_run_and_piece_capacity() {
         let nid = doc.live_id(block).expect("live");
         let tid = doc.arena.get(nid).and_then(|n| n.text).expect("text");
         let leaf = doc.texts.get(tid).expect("leaf");
-        assert_eq!(
-            leaf.snapshot.runs.capacity(),
-            leaf.runs().len(),
-            "runs still have spare cap on block {block}"
-        );
-        assert_eq!(
-            leaf.pieces.capacity(),
-            leaf.pieces.len(),
-            "pieces still have spare cap on block {block}"
-        );
+        assert_bounded(&leaf.snapshot.runs, block);
+        assert_bounded(&leaf.pieces, block);
         saw_text = true;
     }
     assert!(saw_text);

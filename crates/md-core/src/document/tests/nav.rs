@@ -356,7 +356,7 @@ fn a_text_edit_keeps_the_order_index_and_a_structural_edit_rebuilds_it() {
     use crate::document::order::{rebuilds, reset_rebuilds};
     use crate::document::{Caret, Command, Sel, apply};
 
-    let mut doc = doc_of("one\n\ntwo\n\nthree\n");
+    let mut doc = doc_of(&"one\n\n".repeat(128));
     reset_rebuilds();
 
     let first = doc.first_text_leaf().expect("leaf");
@@ -399,4 +399,47 @@ fn a_text_edit_keeps_the_order_index_and_a_structural_edit_rebuilds_it() {
     );
     assert_eq!(doc.cmp_reading_order(first, last), std::cmp::Ordering::Less);
     assert_eq!(rebuilds(), 2, "the structural edit rebuilds the rank once");
+}
+
+#[test]
+fn local_comparisons_and_early_visits_do_not_scan_a_wide_document() {
+    use crate::document::arena::READS;
+    use crate::document::order::{rebuilds, reset_rebuilds};
+    for n in [100, 10_000] {
+        let doc = doc_of(&"paragraph\n\n".repeat(n));
+        let first = doc.first_text_leaf().unwrap();
+        let second = doc.nth_text_leaf_from(first, 1).unwrap();
+        READS.with(|r| r.set(0));
+        let mut seen = Vec::new();
+        doc.for_each_text_leaf(|id, _| {
+            seen.push(id);
+            false
+        });
+        assert_eq!(seen, vec![first]);
+        assert!(
+            READS.with(|r| r.get()) < 10,
+            "early stop must not previsit siblings"
+        );
+
+        reset_rebuilds();
+        READS.with(|r| r.set(0));
+        assert_eq!(
+            doc.cmp_reading_order(first, second),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            doc.cmp_reading_order(second, first),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(rebuilds(), 0);
+        assert!(READS.with(|r| r.get()) < 20);
+
+        READS.with(|r| r.set(0));
+        let selection = doc.whole_document_sel().unwrap();
+        assert_eq!(selection.anchor.block, first);
+        assert!(
+            READS.with(|r| r.get()) < 40,
+            "select all must only inspect boundaries"
+        );
+    }
 }

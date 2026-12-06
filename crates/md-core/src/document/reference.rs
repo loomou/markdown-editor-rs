@@ -33,7 +33,6 @@ pub(crate) fn parse_definition(line: &str) -> Option<Definition> {
     let source = normalize_line(line)?;
     let mut opts = Options::empty();
     opts.remove(Options::ENABLE_DEFINITION_LIST);
-    crate::document::metrics::note_parser();
     let parsed = Parsed::new(&source, opts);
     for (label, def) in parsed.reference_definitions().iter() {
         let Some(raw) = source.get(def.span.clone()) else {

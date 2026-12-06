@@ -224,16 +224,16 @@ impl Document {
     }
 
     fn for_each_leaf_text(&self, collapsed: bool, mut visit: impl FnMut(BlockId, &str) -> bool) {
-        let mut stack = vec![self.root];
-        while let Some(id) = stack.pop() {
+        // Advance through links instead of pushing every sibling before visiting
+        // the first leaf. A caller that stops early now only pays for its prefix.
+        let mut current = Some(self.root);
+        while let Some(id) = current {
             #[cfg(test)]
             DOC_WALKS.with(|count| count.set(count.get() + 1));
             let Some(node) = self.arena.get(id) else {
-                continue;
+                break;
             };
-            let kind_leaf = node.kind.is_text_leaf();
-            let child = node.last_child;
-            if kind_leaf {
+            if node.kind.is_text_leaf() {
                 let text = if collapsed {
                     self.collapsed_display(id)
                 } else {
@@ -243,11 +243,7 @@ impl Document {
                     return;
                 }
             }
-            let mut child = child;
-            while let Some(c) = child {
-                stack.push(c);
-                child = self.arena.get(c).and_then(|n| n.prev_sibling);
-            }
+            current = self.preorder_next(id);
         }
     }
 

@@ -1,5 +1,6 @@
 use super::arena::TextId;
 use super::chars::floor_char_boundary;
+use super::offset_map::OffsetMap;
 use crate::inline::{InlineMarks, InlineRun};
 use std::ops::Range;
 use std::sync::Arc;
@@ -35,12 +36,33 @@ pub struct LeafText {
     pub pieces: Vec<TextPiece>,
     pub source: LeafSource,
     pub(crate) snapshot: Arc<LeafSnapshot>,
-    pub s2d: Vec<usize>,
+    pub(crate) s2d: OffsetMap,
     pub(crate) constructs: Option<Vec<super::focus::RawConstruct>>,
     pub revision: u64,
 }
 
 impl LeafText {
+    /// A single unchanged source span with one style run. Build the snapshot
+    /// before sharing it so loading does not repeatedly enter Arc's COW path.
+    pub(crate) fn plain_source(text: &str, range: Range<u32>, marks: InlineMarks) -> Self {
+        Self {
+            pieces: vec![TextPiece::Source(range.clone())],
+            source: LeafSource::Span(range),
+            snapshot: Arc::new(LeafSnapshot {
+                display: text.to_owned(),
+                runs: vec![InlineRun {
+                    display_range: 0..text.len() as u32,
+                    source_range: Some(0..text.len() as u32),
+                    marks,
+                    link: None,
+                }],
+            }),
+            s2d: OffsetMap::identity(text.len()),
+            constructs: Some(Vec::new()),
+            revision: 1,
+        }
+    }
+
     pub fn display(&self) -> &str {
         &self.snapshot.display
     }
@@ -55,6 +77,22 @@ impl LeafText {
 
     pub(crate) fn snapshot_mut(&mut self) -> &mut LeafSnapshot {
         Arc::make_mut(&mut self.snapshot)
+    }
+
+    pub(crate) fn shrink_runs_and_pieces(&mut self) {
+        fn shrink_excess<T>(values: &mut Vec<T>) {
+            let spare = values.capacity().saturating_sub(values.len());
+            if spare > 0
+                && (values.capacity() >= values.len().saturating_mul(2)
+                    || spare.saturating_mul(std::mem::size_of::<T>()) >= 4096)
+            {
+                values.shrink_to_fit();
+            }
+        }
+        if let Some(snapshot) = Arc::get_mut(&mut self.snapshot) {
+            shrink_excess(&mut snapshot.runs);
+        }
+        shrink_excess(&mut self.pieces);
     }
 
     pub(crate) fn source_str<'a>(&'a self, doc_source: &'a str) -> &'a str {
@@ -386,12 +424,23 @@ pub struct TextStore {
 }
 
 impl TextStore {
+    #[cfg(test)]
     pub fn new() -> Self {
+        Self::with_capacity(0)
+    }
+
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        let mut index = Vec::with_capacity(capacity.saturating_add(1));
+        index.push(TEXT_NONE);
         TextStore {
-            index: vec![TEXT_NONE],
+            index,
             dense: Vec::new(),
             free: Vec::new(),
         }
+    }
+
+    pub(crate) fn reserve_leaves(&mut self, capacity: usize) {
+        self.dense.reserve_exact(capacity);
     }
 
     pub(crate) fn push_slot(&mut self) {
@@ -433,11 +482,15 @@ impl TextStore {
     }
 
     pub(crate) fn init_leaf(&mut self, id: TextId) {
-        self.ensure_index(id.index);
         let fresh = LeafText {
             revision: 1,
             ..LeafText::default()
         };
+        self.set_leaf(id, fresh);
+    }
+
+    pub(crate) fn set_leaf(&mut self, id: TextId, fresh: LeafText) {
+        self.ensure_index(id.index);
         let existing = self.index[id.index as usize];
         if existing != TEXT_NONE {
             self.dense[existing as usize] = fresh;
@@ -476,12 +529,10 @@ impl TextStore {
         self.dense.get_mut(dense as usize)
     }
 
+    #[cfg(test)]
     pub(crate) fn shrink_runs_and_pieces(&mut self) {
         for leaf in &mut self.dense {
-            if let Some(snapshot) = Arc::get_mut(&mut leaf.snapshot) {
-                snapshot.runs.shrink_to_fit();
-            }
-            leaf.pieces.shrink_to_fit();
+            leaf.shrink_runs_and_pieces();
         }
     }
 
@@ -603,6 +654,19 @@ mod shrink_tests {
         store.init_leaf(id);
         assert_eq!(store.dense_len(), 1);
         assert!(store.get(id).expect("leaf").pieces.is_empty());
+    }
+
+    #[test]
+    fn loading_container_heavy_text_does_not_reserve_text_for_every_node() {
+        let source =
+            "> - a sufficiently long plain item for the large-tree reserve\n\n".repeat(12_000);
+        let doc = crate::document::load_markdown_owned(source, crate::document::editor_options());
+        let store = &doc.texts;
+        assert!(store.index.len() > store.dense.len() * 2);
+        assert!(store.dense.len() >= 12_000);
+        assert!(store.dense.capacity() <= store.dense.len().next_power_of_two());
+        let counts = doc.take_loaded_text_counts().expect("initial counts");
+        assert_eq!(counts.total_words, 12_000 * 9);
     }
 
     #[test]

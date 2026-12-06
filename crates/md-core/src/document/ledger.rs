@@ -11,6 +11,10 @@ impl Document {
     }
 
     pub(crate) fn commit(&mut self, before: u64, changes: Vec<DocChange>) -> ChangeSet {
+        self.initial_load.get_mut().take();
+        self.line_index
+            .get_mut()
+            .record(&changes, self.arena.structure_epoch());
         self.revision += 1;
         let delta = ChangeSet {
             before_revision: before,

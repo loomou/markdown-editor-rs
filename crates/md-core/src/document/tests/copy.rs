@@ -701,6 +701,39 @@ fn a_small_selection_does_not_walk_the_whole_document() {
 }
 
 #[test]
+fn the_first_cross_block_copy_does_not_build_a_document_order_index() {
+    use crate::document::arena::READS;
+    use crate::document::order::{rebuilds, reset_rebuilds};
+    for size in [100, 10_000] {
+        let doc = load_markdown(
+            &format!("one\n\n> two\n\n{}", "tail\n\n".repeat(size)),
+            editor_options(),
+        );
+        let first = doc.first_text_leaf().unwrap();
+        let second = doc.nth_text_leaf_from(first, 1).unwrap();
+        reset_rebuilds();
+        READS.with(|r| r.set(0));
+        let forward = Sel {
+            anchor: caret(first, 0),
+            head: caret(second, 3),
+        };
+        let a = doc.copy_markdown(forward);
+        let b = doc.copy_markdown(Sel {
+            anchor: forward.head,
+            head: forward.anchor,
+        });
+        assert_eq!(a, "one\n\n> two");
+        assert_eq!(b, a);
+        assert_eq!(
+            rebuilds(),
+            0,
+            "a local selection must not initialize a global rank"
+        );
+        assert!(READS.with(|r| r.get()) < 300, "size {size}");
+    }
+}
+
+#[test]
 fn a_rule_inside_a_copied_container_is_not_repeated() {
     for source in [
         "p\n\n> a\n>\n> ---\n>\n> b\n\nq\n",
@@ -735,4 +768,200 @@ fn a_rule_after_a_copied_container_is_kept() {
         .filter(|&id| again.kind(id.index) == Some(BlockKind::ThematicBreak))
         .count();
     assert_eq!(rules, 2, "both rules must survive: copied={copied:?}");
+}
+
+#[test]
+fn rules_between_partial_leaves_keep_their_order_and_selection_boundary() {
+    let doc = load_markdown(
+        "before\n\n---\n\n> alpha\n>\n> ***\n>\n> beta\n>\n> ***\n\n***\n\nafter\n\n---\n\nexcluded",
+        editor_options(),
+    );
+    for (a, ao, b, bo, expected) in [
+        (0, 2, 1, 2, "fore\n\n---\n\nal"),
+        (1, 2, 2, 2, "pha\n\n***\n\nbe"),
+        (1, 2, 3, 2, "pha\n\n***\n\nbeta\n\n***\n\n***\n\naf"),
+        (
+            1,
+            0,
+            3,
+            2,
+            "> alpha\n>\n> ***\n>\n> beta\n>\n> ***\n\n***\n\naf",
+        ),
+        (0, 0, 1, 0, "before\n\n---"),
+    ] {
+        let forward = sel(&doc, a, ao, b, bo);
+        assert_eq!(doc.copy_markdown(forward), expected);
+        assert_eq!(
+            doc.copy_markdown(Sel {
+                anchor: forward.head,
+                head: forward.anchor
+            }),
+            expected,
+        );
+    }
+}
+
+#[test]
+fn copied_footnotes_follow_transitive_dependencies_and_live_definition_edits() {
+    let mut doc = load_markdown(
+        "use[^a]\n\n[^a]: first[^b]\n\n[^b]: second[^a]\n\n[^unused]: excluded",
+        editor_options(),
+    );
+    let expected = "use[^a]\n\n[^a]: first[^b]\n\n[^b]: second[^a]";
+    assert_eq!(copy_all(&doc, 0), expected);
+    let leaf = doc
+        .text_leaves()
+        .into_iter()
+        .find(|&id| {
+            doc.live_id(id)
+                .is_some_and(|id| doc.display(id).starts_with("second"))
+        })
+        .unwrap();
+    doc.replace_text(leaf, 0..6, "changed");
+    assert_eq!(copy_all(&doc, 0), expected.replace("second", "changed"));
+    assert_eq!(copy_all(&doc, 0), expected.replace("second", "changed"));
+}
+
+#[test]
+fn far_copy_work_depends_on_the_selection_not_the_unselected_suffix() {
+    use crate::document::arena::READS;
+    use crate::document::order::{rebuilds, reset_rebuilds};
+    let mut work = Vec::new();
+    for size in [400, 20_000] {
+        let paragraphs: Vec<_> = (0..size).map(|i| format!("paragraph {i}")).collect();
+        let doc = load_markdown(&paragraphs.join("\n\n"), editor_options());
+        let forward = sel(&doc, 70, 3, 170, 7);
+        let mut pieces = paragraphs[70..=170].to_vec();
+        pieces[0] = pieces[0][3..].to_owned();
+        *pieces.last_mut().unwrap() = pieces.last().unwrap()[..7].to_owned();
+        let expected = pieces.join("\n\n");
+        for selection in [
+            forward,
+            Sel {
+                anchor: forward.head,
+                head: forward.anchor,
+            },
+        ] {
+            reset_rebuilds();
+            READS.with(|r| r.set(0));
+            assert_eq!(doc.copy_markdown(selection), expected);
+            let reads = READS.with(|r| r.get());
+            assert_eq!(
+                rebuilds(),
+                0,
+                "a far copy must not initialize the global rank"
+            );
+            assert!(reads < 20_000, "size {size}: {reads} arena reads");
+            work.push(reads);
+        }
+    }
+    assert_eq!(
+        &work[..2],
+        &work[2..],
+        "unselected suffix must not add copy work"
+    );
+}
+
+#[test]
+fn far_copy_keeps_slot_order_independent_through_split_undo_and_redo() {
+    use crate::doc::Doc;
+    use crate::document::Command;
+    use crate::document::order::{rebuilds, reset_rebuilds};
+    let mut doc = Doc::new(load_markdown(&"alpha\n\n".repeat(256), editor_options()));
+    let leaves = doc.text_leaves();
+    let original = doc.document.clone();
+    let inserted = doc.apply(Sel::collapsed(caret(leaves[0], 1)), Command::Break);
+    assert!(inserted.block > leaves[128]);
+    let selection = Sel {
+        anchor: inserted,
+        head: caret(leaves[128], 5),
+    };
+    let expected = format!("lpha{}", "\n\nalpha".repeat(128));
+    {
+        let snapshot = doc.document.clone();
+        reset_rebuilds();
+        assert_eq!(snapshot.copy_markdown(selection), expected);
+        assert_eq!(
+            snapshot.copy_markdown(Sel {
+                anchor: selection.head,
+                head: selection.anchor
+            }),
+            expected
+        );
+        assert_eq!(rebuilds(), 0);
+    }
+    doc.undo().expect("undo split");
+    let before_sel = Sel {
+        anchor: caret(leaves[0], 0),
+        head: caret(leaves[128], 5),
+    };
+    assert_eq!(
+        doc.copy_markdown(before_sel),
+        original.copy_markdown(before_sel)
+    );
+    doc.redo().expect("redo split");
+    reset_rebuilds();
+    assert_eq!(doc.copy_markdown(selection), expected);
+    assert_eq!(rebuilds(), 0);
+}
+
+#[test]
+fn far_copy_of_a_promoted_container_stops_at_its_selected_last_leaf() {
+    use crate::document::order::{rebuilds, reset_rebuilds};
+    for container in [
+        "> a\n>\n> ---\n>\n> b\n>\n> ---",
+        "- a\n  - b\n  - c\n- d",
+        "| a | b |\n| --- | --- |\n| c | d |",
+        "[^note]: a\n\n    ---\n\n    b",
+    ] {
+        let selected = format!("{}{container}", "prefix\n\n".repeat(64));
+        let reference = load_markdown(&selected, editor_options());
+        let end = reference.text_leaves().len() - 1;
+        let doc = load_markdown(
+            &format!("{selected}\n\n{}", "suffix\n\n".repeat(1000)),
+            editor_options(),
+        );
+        let leaves = doc.text_leaves();
+        let hi = doc.live_id(leaves[end]).unwrap();
+        let forward = sel(&doc, 0, 0, end, doc.caret_text(hi).len());
+        let expected = reference.to_markdown().trim_end_matches('\n').to_owned();
+        reset_rebuilds();
+        assert_eq!(doc.copy_markdown(forward), expected, "{container}");
+        assert_eq!(
+            doc.copy_markdown(Sel {
+                anchor: forward.head,
+                head: forward.anchor
+            }),
+            expected,
+            "{container}"
+        );
+        assert_eq!(rebuilds(), 0);
+    }
+}
+
+#[test]
+fn range_order_matches_preorder_for_nested_and_newly_inserted_nodes() {
+    use crate::document::order::{rebuilds, reset_rebuilds};
+    let mut doc = load_markdown(
+        &format!(
+            "{}{}",
+            "# head\n\n> quote\n>\n> - nested\n> - next\n\n".repeat(16),
+            "tail"
+        ),
+        editor_options(),
+    );
+    let first = doc.first_text_leaf().unwrap();
+    doc.split_leaf(first, 1);
+    let order = doc.preorder();
+    reset_rebuilds();
+    for (i, &a) in order.iter().enumerate() {
+        for (j, &b) in order.iter().enumerate() {
+            assert_eq!(
+                doc.range_order_compare(a, b),
+                Some(i.cmp(&j)),
+                "nodes {i}/{j}"
+            );
+        }
+    }
+    assert_eq!(rebuilds(), 0);
 }

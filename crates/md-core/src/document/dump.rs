@@ -128,7 +128,7 @@ pub fn dump_document(doc: &Document) -> String {
             if i > 0 {
                 s2d.push_str(", ");
             }
-            if *v == UNMAPPED {
+            if v == UNMAPPED {
                 s2d.push('_');
             } else {
                 let _ = write!(s2d, "{v}");

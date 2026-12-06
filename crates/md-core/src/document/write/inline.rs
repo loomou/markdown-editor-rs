@@ -96,7 +96,6 @@ fn is_block_marker_line(line: &str) -> bool {
 }
 
 fn reparse_keeps_the_text(source: &str, expected: LeadingBlock) -> bool {
-    crate::document::metrics::note_parser();
     let events: Vec<Event<'_>> = Parser::new_ext(source, editor_options()).collect();
     let (Some(first), Some(last)) = (events.first(), events.last()) else {
         return false;

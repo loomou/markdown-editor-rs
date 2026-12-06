@@ -8,6 +8,10 @@ impl Document {
         if let Some(first) = node.first_child {
             return Some(first);
         }
+        self.preorder_after(id)
+    }
+
+    pub(crate) fn preorder_after(&self, id: NodeId) -> Option<NodeId> {
         let mut cur = id;
         loop {
             if cur == self.root {
@@ -19,6 +23,17 @@ impl Document {
             }
             cur = n.parent?;
         }
+    }
+
+    /// Walk an immutable range without first collecting the entire document.
+    /// `end` is excluded; `None` continues to the end of the tree.
+    pub(crate) fn preorder_range(
+        &self,
+        start: NodeId,
+        end: Option<NodeId>,
+    ) -> impl Iterator<Item = NodeId> + '_ {
+        std::iter::successors(Some(start), |&id| self.preorder_next(id))
+            .take_while(move |&id| Some(id) != end)
     }
 
     pub(crate) fn preorder_prev(&self, id: NodeId) -> Option<NodeId> {
@@ -64,31 +79,33 @@ impl Document {
     }
 
     pub fn whole_document_sel(&self) -> Option<Sel> {
-        let leaves = self.text_leaves();
-        let trailing_blank = leaves.len() > 1
-            && self.kind(leaves[leaves.len() - 1]) == Some(BlockKind::Paragraph)
-            && self
-                .live_id(leaves[leaves.len() - 1])
-                .is_some_and(|id| self.caret_text(id).is_empty());
+        let first = self.first_text_leaf()?;
+        let mut last = self.root;
+        while let Some(child) = self.arena.get(last)?.last_child {
+            last = child;
+        }
+        if !self.arena.get(last)?.kind.is_text_leaf() {
+            last = self.prev_text_leaf(last)?;
+        }
+        let trailing_blank = first != last.index
+            && self.arena.get(last)?.kind == BlockKind::Paragraph
+            && self.caret_text(last).is_empty();
         if trailing_blank {
-            let kept = &leaves[..leaves.len() - 1];
-            if let Some(sel) = self.sel_over_leaves(kept)
-                && sel.anchor != sel.head
-            {
+            let previous = self.prev_text_leaf(last)?;
+            let sel = self.sel_over_endpoints(first, previous.index);
+            if sel.anchor != sel.head {
                 return Some(sel);
             }
         }
-        self.sel_over_leaves(&leaves)
+        Some(self.sel_over_endpoints(first, last.index))
     }
 
-    fn sel_over_leaves(&self, leaves: &[BlockId]) -> Option<Sel> {
-        let first = *leaves.first()?;
-        let last = *leaves.last()?;
+    fn sel_over_endpoints(&self, first: BlockId, last: BlockId) -> Sel {
         let mut anchor = self
-            .textless_block_before(self.live_id(first)?)
+            .textless_block_before(self.live_id(first).expect("live first"))
             .unwrap_or(first);
         let head = self
-            .textless_block_after(self.live_id(last)?)
+            .textless_block_after(self.live_id(last).expect("live last"))
             .unwrap_or(last);
         let head_offset = self
             .live_id(head)
@@ -96,10 +113,10 @@ impl Document {
             .unwrap_or(0);
         if anchor == head {
             anchor = self
-                .outermost_wrapper(self.live_id(head)?)
+                .outermost_wrapper(self.live_id(head).expect("live head"))
                 .unwrap_or(anchor);
         }
-        Some(Sel {
+        Sel {
             anchor: Caret {
                 block: anchor,
                 offset: 0,
@@ -108,7 +125,7 @@ impl Document {
                 block: head,
                 offset: head_offset,
             },
-        })
+        }
     }
 
     fn outermost_wrapper(&self, id: NodeId) -> Option<BlockId> {
@@ -150,21 +167,35 @@ impl Document {
     }
 
     pub(crate) fn subtree_has_text_leaf(&self, id: NodeId) -> bool {
-        let mut stack = vec![id];
-        while let Some(cur) = stack.pop() {
-            let Some(node) = self.arena.get(cur) else {
-                continue;
+        let mut current = id;
+        loop {
+            let Some(node) = self.arena.get(current) else {
+                return false;
             };
             if node.kind.is_text_leaf() {
                 return true;
             }
-            let mut child = node.first_child;
-            while let Some(c) = child {
-                stack.push(c);
-                child = self.arena.get(c).and_then(|n| n.next_sibling);
+            if let Some(child) = node.first_child {
+                current = child;
+                continue;
+            }
+            loop {
+                if current == id {
+                    return false;
+                }
+                let Some(node) = self.arena.get(current) else {
+                    return false;
+                };
+                if let Some(next) = node.next_sibling {
+                    current = next;
+                    break;
+                }
+                let Some(parent) = node.parent else {
+                    return false;
+                };
+                current = parent;
             }
         }
-        false
     }
 
     pub fn nth_text_leaf_from(&self, from: BlockId, delta: i32) -> Option<BlockId> {
@@ -223,5 +254,76 @@ impl Document {
             cur = next;
         }
         Ordering::Greater
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+    #[test]
+    fn endpoint_selection_matches_the_original_leaf_list_semantics() {
+        use crate::document::{Caret, Sel};
+        fn old_selection(doc: &Document) -> Option<Sel> {
+            let leaves = doc.text_leaves();
+            let select = |leaves: &[u32]| {
+                let first = *leaves.first()?;
+                let last = *leaves.last()?;
+                let mut anchor = doc
+                    .textless_block_before(doc.live_id(first)?)
+                    .unwrap_or(first);
+                let head = doc.textless_block_after(doc.live_id(last)?).unwrap_or(last);
+                let offset = doc.caret_text(doc.live_id(head)?).len();
+                if anchor == head {
+                    anchor = doc.outermost_wrapper(doc.live_id(head)?).unwrap_or(anchor);
+                }
+                Some(Sel {
+                    anchor: Caret {
+                        block: anchor,
+                        offset: 0,
+                    },
+                    head: Caret {
+                        block: head,
+                        offset,
+                    },
+                })
+            };
+            if leaves.len() > 1
+                && doc.kind(*leaves.last()?) == Some(BlockKind::Paragraph)
+                && doc.caret_text(doc.live_id(*leaves.last()?)?).is_empty()
+                && let Some(sel) = select(&leaves[..leaves.len() - 1])
+                && sel.anchor != sel.head
+            {
+                return Some(sel);
+            }
+            select(&leaves)
+        }
+        let mut cases: Vec<String> = vec![
+            "# heading\n\n```\ncode\n```\n".into(),
+            "![alt](x.png)\n\ntext[^1]\n\n[^1]: note\n".into(),
+        ];
+        for before in ["", "---\n\n", ">\n\n", "-\n\n"] {
+            for body in [
+                "",
+                "a\n\n",
+                "> text\n\n",
+                "- a\n  - b\n\n",
+                "|a|\n|-|\n|b|\n\n",
+            ] {
+                for after in ["", "---\n\n", ">\n\n", "\n\n\n"] {
+                    cases.push(format!("{before}{body}{after}"));
+                }
+            }
+        }
+        for source in cases {
+            let mut doc =
+                crate::document::load_markdown(&source, crate::document::editor_options());
+            assert_eq!(doc.whole_document_sel(), old_selection(&doc), "{source:?}");
+            doc.ensure_trailing_blank();
+            assert_eq!(
+                doc.whole_document_sel(),
+                old_selection(&doc),
+                "with filler: {source:?}"
+            );
+        }
     }
 }

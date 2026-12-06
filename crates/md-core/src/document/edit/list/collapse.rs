@@ -30,8 +30,7 @@ pub(crate) fn lists_touching_span(doc: &Document, span: &[crate::block::BlockId]
 }
 
 pub(crate) fn all_lists(doc: &Document) -> Vec<NodeId> {
-    doc.preorder()
-        .into_iter()
+    doc.preorder_range(doc.root, None)
         .filter(|&id| doc.arena.get(id).is_some_and(|n| n.kind == BlockKind::List))
         .collect()
 }

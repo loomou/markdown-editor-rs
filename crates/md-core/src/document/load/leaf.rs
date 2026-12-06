@@ -1,8 +1,8 @@
 use super::builder::{Builder, HostIndent};
 use super::walk::LeafCtx;
 use crate::block::BlockKind;
-use crate::document::bind;
 use crate::document::focus::RawConstruct;
+use crate::document::offset_map::OffsetMap;
 use crate::inline::InlineMarks;
 use std::ops::Range;
 
@@ -41,13 +41,25 @@ impl Builder {
         {
             range.start = floor.min(range.end);
         }
-        let pieces = self.split_off_block_prefixes(source, range, verbatim);
         let Some(leaf) = self.current_leaf.as_mut() else {
             return;
         };
-        for piece in pieces {
-            leaf.source_ranges.push(piece);
+        // Inline containers cover their whole span before visiting children
+        // and again when closing. A range already retained in full cannot add
+        // source bytes, even if this visit uses different prefix rules.
+        if leaf
+            .source_ranges
+            .last()
+            .is_some_and(|covered| covered.start <= range.start && range.end <= covered.end)
+        {
+            return;
         }
+        let mut ranges = std::mem::take(&mut leaf.source_ranges);
+        self.split_off_block_prefixes(source, range, verbatim, &mut ranges);
+        self.current_leaf
+            .as_mut()
+            .expect("active leaf")
+            .source_ranges = ranges;
     }
 
     fn split_off_block_prefixes(
@@ -55,7 +67,8 @@ impl Builder {
         source: &str,
         range: Range<usize>,
         verbatim: bool,
-    ) -> Vec<Range<usize>> {
+        out: &mut Vec<Range<usize>>,
+    ) {
         let in_quote = self
             .parents
             .iter()
@@ -71,22 +84,23 @@ impl Builder {
             None
         };
         let bytes = source.as_bytes();
-        let mut out = Vec::new();
+        if !in_quote && !phrasing && host.is_none() {
+            push_source_range(out, range);
+            return;
+        }
         let mut seg_start = range.start;
         let mut i = range.start;
-        while i < range.end {
-            if bytes[i] == b'\n'
-                && let Some(j) = block_prefix_end(bytes, i + 1, range.end, in_quote, phrasing, host)
-            {
-                out.push(seg_start..i + 1);
+        while let Some(newline) = source[i..range.end].find('\n') {
+            i += newline;
+            if let Some(j) = block_prefix_end(bytes, i + 1, range.end, in_quote, phrasing, host) {
+                push_source_range(out, seg_start..i + 1);
                 seg_start = j;
                 i = j;
                 continue;
             }
             i += 1;
         }
-        out.push(seg_start..range.end);
-        out
+        push_source_range(out, seg_start..range.end);
     }
 
     pub(super) fn leave_leaf_ranges(&mut self, source: &str, leaf: &mut LeafCtx) {
@@ -97,22 +111,23 @@ impl Builder {
             if let Some(l) = self.texts.get_mut(leaf.id.text_id()) {
                 l.source = crate::document::text::LeafSource::SameAsDisplay;
                 l.constructs = Some(Vec::new());
-                l.s2d = bind::identity_map(l.display().len());
+                l.s2d = OffsetMap::identity(l.display().len());
             }
             return;
         }
-        let ranges = normalized_source_ranges(source, &leaf.source_ranges);
+        normalize_source_ranges(source, &mut leaf.source_ranges);
+        let ranges = &leaf.source_ranges;
         let Some(l) = self.texts.get_mut(leaf.id.text_id()) else {
             return;
         };
         if ranges.is_empty() {
             l.constructs = Some(Vec::new());
             if leaf.kind.is_text_leaf() {
-                l.s2d = bind::identity_map(l.display().len());
+                l.s2d = OffsetMap::identity(l.display().len());
             }
             return;
         }
-        let concat = ConcatMap::new(&ranges);
+        let concat = ConcatMap::new(ranges);
         for run in &mut l.snapshot_mut().runs {
             let Some(range) = run.source_range.as_mut() else {
                 continue;
@@ -160,7 +175,7 @@ impl Builder {
                 crate::document::text::LeafSource::Span(range.start as u32..range.end as u32);
         } else {
             let mut joined = String::with_capacity(ranges.iter().map(Range::len).sum());
-            for range in &ranges {
+            for range in ranges {
                 if let Some(part) = source.get(range.clone()) {
                     joined.push_str(part);
                 }
@@ -185,7 +200,7 @@ impl Builder {
                 crate::document::text::LeafSource::Owned(s) => s,
             };
             if src.is_empty() && !display.is_empty() || src == display {
-                bind::identity_map(display.len())
+                OffsetMap::identity(display.len())
             } else if leaf.is_html() && !display.is_empty() {
                 let span = ranges.first().map(|r| r.start).unwrap_or(0)
                     ..ranges.last().map(|r| r.end).unwrap_or(0);
@@ -198,13 +213,29 @@ impl Builder {
                     }],
                     &concat,
                 )
+                .into()
             } else {
-                replay_s2d(src, display, &leaf.log, &concat)
+                replay_s2d(src, display, &leaf.log, &concat).into()
             }
         };
         if let Some(l) = self.texts.get_mut(leaf.id.text_id()) {
             l.s2d = s2d;
         }
+    }
+}
+
+fn push_source_range(ranges: &mut Vec<Range<usize>>, range: Range<usize>) {
+    if range.is_empty() {
+        return;
+    }
+    if let Some(last) = ranges.last_mut()
+        && range.start <= last.end
+        && last.start <= range.end
+    {
+        last.start = last.start.min(range.start);
+        last.end = last.end.max(range.end);
+    } else {
+        ranges.push(range);
     }
 }
 
@@ -302,7 +333,6 @@ impl Builder {
                 None,
             );
         }
-        crate::document::metrics::note_leaf();
         self.leave_leaf_ranges(source, leaf);
     }
 
@@ -342,40 +372,35 @@ impl Builder {
                 None,
             );
             l.source = crate::document::text::LeafSource::Span(source_range);
-            l.s2d = bind::identity_map(raw.len());
+            l.s2d = OffsetMap::identity(raw.len());
         }
-        crate::document::metrics::note_leaf();
     }
 }
 
-fn normalized_source_ranges(source: &str, ranges: &[Range<usize>]) -> Vec<Range<usize>> {
-    let mut ranges: Vec<_> = ranges
-        .iter()
-        .map(|range| {
-            let start = range.start.min(source.len());
-            let end = range.end.min(source.len()).max(start);
-            start..end
-        })
-        .filter(|range| !range.is_empty())
-        .collect();
+fn normalize_source_ranges(source: &str, ranges: &mut Vec<Range<usize>>) {
+    for range in ranges.iter_mut() {
+        range.start = range.start.min(source.len());
+        range.end = range.end.min(source.len()).max(range.start);
+    }
+    ranges.retain(|range| !range.is_empty());
     ranges.sort_unstable_by_key(|range| (range.start, range.end));
-    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
-    for range in ranges {
-        if let Some(last) = merged.last_mut()
-            && range.start <= last.end
-        {
-            last.end = last.end.max(range.end);
+    let mut merged_len = 0;
+    for read in 0..ranges.len() {
+        let range = ranges[read].clone();
+        if merged_len > 0 && range.start <= ranges[merged_len - 1].end {
+            ranges[merged_len - 1].end = ranges[merged_len - 1].end.max(range.end);
         } else {
-            merged.push(range);
+            ranges[merged_len] = range;
+            merged_len += 1;
         }
     }
-    if let Some(last) = merged.last_mut()
+    ranges.truncate(merged_len);
+    if let Some(last) = ranges.last_mut()
         && let Some(part) = source.get(last.clone())
     {
         last.end = last.start + part.trim_end_matches(['\n', '\r']).len();
     }
-    merged.retain(|range| !range.is_empty());
-    merged
+    ranges.retain(|range| !range.is_empty());
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -458,6 +483,12 @@ struct ConcatMap<'a> {
 
 impl<'a> ConcatMap<'a> {
     fn new(ranges: &'a [Range<usize>]) -> Self {
+        if ranges.len() <= 1 {
+            return Self {
+                ranges,
+                sums: Vec::new(),
+            };
+        }
         let mut sums = Vec::with_capacity(ranges.len() + 1);
         sums.push(0);
         let mut acc = 0usize;
@@ -469,6 +500,10 @@ impl<'a> ConcatMap<'a> {
     }
 
     fn offset(&self, source_offset: usize) -> Option<usize> {
+        if let [range] = self.ranges {
+            return (range.start <= source_offset && source_offset <= range.end)
+                .then(|| source_offset - range.start);
+        }
         let i = self
             .ranges
             .partition_point(|range| range.end < source_offset);
@@ -480,6 +515,148 @@ impl<'a> ConcatMap<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reference_prefixes(
+        source: &str,
+        range: Range<usize>,
+        in_quote: bool,
+        phrasing: bool,
+        host: Option<HostIndent>,
+    ) -> Vec<Range<usize>> {
+        let bytes = source.as_bytes();
+        let mut ranges = Vec::new();
+        let mut start = range.start;
+        let mut i = start;
+        while i < range.end {
+            if bytes[i] == b'\n'
+                && let Some(end) =
+                    block_prefix_end(bytes, i + 1, range.end, in_quote, phrasing, host)
+            {
+                ranges.push(start..i + 1);
+                start = end;
+                i = end;
+            } else {
+                i += 1;
+            }
+        }
+        ranges.push(start..range.end);
+        ranges
+    }
+
+    #[test]
+    fn source_prefix_scan_matches_byte_reference_in_every_context() {
+        for source in [
+            "é€ α😀\n  next\n\tend\n",
+            "> a\n > > b\n\t> c\n>\n  tail",
+            "**a `b\n  c` d**\n\nlast",
+        ] {
+            let boundaries: Vec<_> = source
+                .char_indices()
+                .map(|(at, _)| at)
+                .chain(std::iter::once(source.len()))
+                .collect();
+            for kind in [
+                BlockKind::Paragraph,
+                BlockKind::TableCell,
+                BlockKind::CodeBlock,
+            ] {
+                for in_quote in [false, true] {
+                    for host in [
+                        None,
+                        Some(HostIndent::ContentColumn(4)),
+                        Some(HostIndent::Relative(2)),
+                    ] {
+                        let mut builder = Builder::with_capacity(0);
+                        if in_quote {
+                            let quote = builder.alloc(BlockKind::BlockQuote);
+                            builder.parents.push(quote);
+                        }
+                        builder.hosts.extend(host);
+                        let id = builder.alloc(kind);
+                        builder.enter_leaf(
+                            id,
+                            kind,
+                            super::super::walk::LeafSink::Text,
+                            0..source.len(),
+                        );
+                        for verbatim in [false, true] {
+                            for &start in &boundaries {
+                                for &end in boundaries.iter().filter(|&&end| end >= start) {
+                                    let range = start..end;
+                                    let mut actual = Vec::new();
+                                    builder.split_off_block_prefixes(
+                                        source,
+                                        range.clone(),
+                                        verbatim,
+                                        &mut actual,
+                                    );
+                                    let mut expected = reference_prefixes(
+                                        source,
+                                        range,
+                                        in_quote,
+                                        !verbatim && kind == BlockKind::Paragraph,
+                                        if verbatim { host } else { None },
+                                    );
+                                    normalize_source_ranges(source, &mut actual);
+                                    normalize_source_ranges(source, &mut expected);
+                                    assert_eq!(
+                                        actual, expected,
+                                        "{source:?}, {start}..{end}, {kind:?}, quote={in_quote}, host={host:?}, verbatim={verbatim}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn merging_covered_ranges_preserves_gaps_and_out_of_order_spans() {
+        let source = "a".repeat(128);
+        let mut rng = Rng(0x2C06_98F3_E971_45AB);
+        for _ in 0..200 {
+            let mut actual = Vec::new();
+            let mut expected = Vec::new();
+            for _ in 0..80 {
+                let start = (rng.next() % 128) as usize;
+                let end = start + (rng.next() as usize % (129 - start));
+                let range = start..end;
+                expected.push(range.clone());
+                push_source_range(&mut actual, range);
+                let mut normalized = actual.clone();
+                normalize_source_ranges(&source, &mut normalized);
+                let mut reference = expected.clone();
+                normalize_source_ranges(&source, &mut reference);
+                assert_eq!(normalized, reference);
+            }
+        }
+    }
+
+    #[test]
+    fn covered_inline_children_do_not_accumulate_source_ranges() {
+        let source = "**a `b` [c](url) d**";
+        let mut builder = Builder::with_capacity(0);
+        let id = builder.alloc(BlockKind::Paragraph);
+        builder.enter_leaf(
+            id,
+            BlockKind::Paragraph,
+            super::super::walk::LeafSink::Text,
+            0..source.len(),
+        );
+        builder.cover_source(source, 0..source.len());
+        for _ in 0..100 {
+            builder.cover_source(source, 2..3);
+            builder.cover_verbatim(source, 4..7);
+            builder.cover_source(source, 8..16);
+            builder.cover_source(source, 0..source.len());
+        }
+        assert_eq!(
+            builder.current_leaf.unwrap().source_ranges,
+            vec![0..source.len()]
+        );
+    }
 
     fn linear_offset(ranges: &[Range<usize>], at: usize) -> Option<usize> {
         let mut acc = 0;

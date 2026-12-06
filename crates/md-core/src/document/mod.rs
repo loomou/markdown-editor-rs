@@ -19,10 +19,14 @@ pub mod edit;
 mod export;
 mod focus;
 pub(crate) mod history;
+mod initial_load;
 mod ledger;
+mod line_index;
 mod load;
-mod metrics;
+#[cfg(feature = "bench-support")]
+pub mod load_timings;
 mod nav;
+mod offset_map;
 mod order;
 mod paste;
 mod promote;
@@ -50,9 +54,8 @@ pub use edit::{
 };
 pub use export::WriteSnapshot;
 pub use focus::{FocusBias, RevealedImage, RevealedMath};
+pub use initial_load::LoadedTextCounts;
 pub use load::Link;
-#[cfg(feature = "load-metrics")]
-pub use metrics::{reset as metrics_reset, snapshot as metrics_snapshot};
 pub use text::LeafSnapshot;
 #[cfg(feature = "bench-support")]
 pub use text_edit::bench_probe;
@@ -88,6 +91,8 @@ pub struct Document {
     pub(crate) focus: Option<focus::InlineFocus>,
     pub(crate) block_edit: Option<NodeId>,
     order: RefCell<OrderIndex>,
+    line_index: RefCell<line_index::LineIndex>,
+    initial_load: RefCell<Option<initial_load::InitialLoad>>,
 }
 
 impl Document {
@@ -134,6 +139,11 @@ impl Document {
 
 pub fn load_markdown(md: &str, opts: Options) -> Document {
     load::load(md, opts)
+}
+
+/// Consumes file contents and prepares one-shot counts/resource metadata for the editor.
+pub fn load_markdown_owned(md: String, opts: Options) -> Document {
+    load::load_owned(md, opts)
 }
 
 pub fn editor_options() -> Options {

@@ -1,6 +1,13 @@
+pub(crate) mod replay;
+
 use crate::block::{BlockKind, NodeExtra};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroU32;
+
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct NodeId {
@@ -84,15 +91,23 @@ pub struct DocumentArena {
 
 impl DocumentArena {
     pub fn new() -> Self {
+        Self::with_capacity(0)
+    }
+
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        let mut slots = Vec::with_capacity(capacity.saturating_add(1));
+        slots.push(Slot {
+            generation: 0,
+            live: false,
+            retired: false,
+            node: Node::new(BlockKind::DocRoot),
+        });
+        let mut retained = Vec::with_capacity(capacity.saturating_add(1));
+        retained.push(0);
         DocumentArena {
-            slots: vec![Slot {
-                generation: 0,
-                live: false,
-                retired: false,
-                node: Node::new(BlockKind::DocRoot),
-            }],
+            slots,
             frozen: HashMap::new(),
-            retained: vec![0],
+            retained,
             free_list: Vec::new(),
             structure_epoch: 0,
         }
@@ -257,6 +272,8 @@ impl DocumentArena {
     }
 
     pub fn get(&self, id: NodeId) -> Option<&Node> {
+        #[cfg(test)]
+        READS.with(|reads| reads.set(reads.get() + 1));
         let slot = self.slots.get(id.index as usize)?;
         if slot.live && slot.generation == id.generation.get() {
             Some(&slot.node)
@@ -348,38 +365,7 @@ impl DocumentArena {
     }
 
     pub fn detach(&mut self, id: NodeId) {
-        let Some(node) = self.get(id) else {
-            return;
-        };
-        let parent = node.parent;
-        let prev = node.prev_sibling;
-        let next = node.next_sibling;
-        self.structure_epoch += 1;
-        if let Some(p) = parent
-            && let Some(pn) = self.get_mut(p)
-        {
-            if pn.first_child == Some(id) {
-                pn.first_child = next;
-            }
-            if pn.last_child == Some(id) {
-                pn.last_child = prev;
-            }
-        }
-        if let Some(prev) = prev
-            && let Some(n) = self.get_mut(prev)
-        {
-            n.next_sibling = next;
-        }
-        if let Some(next) = next
-            && let Some(n) = self.get_mut(next)
-        {
-            n.prev_sibling = prev;
-        }
-        if let Some(n) = self.get_mut(id) {
-            n.parent = None;
-            n.prev_sibling = None;
-            n.next_sibling = None;
-        }
+        replay::ReplayArena::detach(self, id);
     }
 
     pub(crate) fn insert_after(
@@ -388,61 +374,11 @@ impl DocumentArena {
         after: Option<NodeId>,
         child: NodeId,
     ) -> bool {
-        let valid_parent = self.get(parent).is_some();
-        let valid_child = self.get(child).is_some() && child != parent && Some(child) != after;
-        let valid_anchor =
-            after.is_none_or(|id| self.get(id).is_some_and(|node| node.parent == Some(parent)));
-        if !valid_parent || !valid_child || !valid_anchor {
-            return false;
-        }
-
-        self.structure_epoch += 1;
-        self.detach(child);
-        let next = match after {
-            Some(prev) => self.get(prev).and_then(|n| n.next_sibling),
-            None => self.get(parent).and_then(|n| n.first_child),
-        };
-        if let Some(c) = self.get_mut(child) {
-            c.parent = Some(parent);
-            c.prev_sibling = after;
-            c.next_sibling = next;
-        }
-        match after {
-            Some(prev) => {
-                if let Some(n) = self.get_mut(prev) {
-                    n.next_sibling = Some(child);
-                }
-            }
-            None => {
-                if let Some(p) = self.get_mut(parent) {
-                    p.first_child = Some(child);
-                }
-            }
-        }
-        if let Some(next) = next
-            && let Some(n) = self.get_mut(next)
-        {
-            n.prev_sibling = Some(child);
-        }
-        if let Some(p) = self.get_mut(parent) {
-            if after == p.last_child || p.last_child.is_none() {
-                p.last_child = Some(child);
-            }
-            if p.first_child.is_none() {
-                p.first_child = Some(child);
-            }
-        }
-        true
+        replay::ReplayArena::insert_after(self, parent, after, child)
     }
 
     pub(crate) fn append_child(&mut self, parent: NodeId, child: NodeId) -> bool {
-        let last = self.get(parent).and_then(|p| p.last_child);
-        if last == Some(child) {
-            return self
-                .get(child)
-                .is_some_and(|node| node.parent == Some(parent));
-        }
-        self.insert_after(parent, last, child)
+        replay::ReplayArena::append_child(self, parent, child)
     }
 
     pub fn children(&self, parent: NodeId) -> Children<'_> {

@@ -1,5 +1,6 @@
 use super::chars::floor_char_boundary;
 use super::load::strip_html;
+use super::offset_map::OffsetAccess;
 use super::{Document, NodeId, sanitized_editor_options};
 use crate::block::{BlockKind, NodeExtra};
 use crate::inline::{InlineMarks, InlineRun};
@@ -434,37 +435,51 @@ pub(crate) fn extend_end_past_encoded_token(source: &str, s0: usize, s1: usize) 
     s1
 }
 
-pub(crate) fn source_to_display(s2d: &[usize], s: usize) -> usize {
-    let i = s.min(s2d.len().saturating_sub(1));
-    s2d.get(i).copied().unwrap_or(0)
-}
-
-pub(crate) fn display_to_source_inner(s2d: &[usize], d: usize) -> usize {
-    if s2d.is_empty() {
+pub(crate) fn source_to_display(s2d: &(impl OffsetAccess + ?Sized), s: usize) -> usize {
+    if let Some(len) = s2d.identity_len() {
+        return s.min(len);
+    }
+    if s2d.len() == 0 {
         return 0;
     }
-    let max_d = *s2d.last().unwrap_or(&0);
+    s2d.value(s.min(s2d.len() - 1))
+}
+
+pub(crate) fn display_to_source_inner(s2d: &(impl OffsetAccess + ?Sized), d: usize) -> usize {
+    if let Some(len) = s2d.identity_len() {
+        return d.min(len);
+    }
+    if s2d.len() == 0 {
+        return 0;
+    }
+    let max_d = s2d.value(s2d.len() - 1);
     let d = d.min(max_d);
-    let last = s2d.partition_point(|&md| md <= d).saturating_sub(1);
-    if s2d[last] == d {
+    let last = s2d.partition_point(|md| md <= d).saturating_sub(1);
+    if s2d.value(last) == d {
         last
     } else {
         display_to_source_outer(s2d, d)
     }
 }
 
-pub(crate) fn display_to_source_outer(s2d: &[usize], d: usize) -> usize {
-    s2d.partition_point(|&md| md <= d).saturating_sub(1)
+pub(crate) fn display_to_source_outer(s2d: &(impl OffsetAccess + ?Sized), d: usize) -> usize {
+    if let Some(len) = s2d.identity_len() {
+        return d.min(len);
+    }
+    s2d.partition_point(|md| md <= d).saturating_sub(1)
 }
 
-pub(crate) fn display_to_source_content_end(s2d: &[usize], d: usize) -> usize {
-    if s2d.is_empty() {
+pub(crate) fn display_to_source_content_end(s2d: &(impl OffsetAccess + ?Sized), d: usize) -> usize {
+    if let Some(len) = s2d.identity_len() {
+        return d.min(len);
+    }
+    if s2d.len() == 0 {
         return 0;
     }
-    let max_d = *s2d.last().unwrap_or(&0);
+    let max_d = s2d.value(s2d.len() - 1);
     let d = d.min(max_d);
-    let upper = s2d.partition_point(|&md| md <= d);
-    let first_eq = s2d[..upper].partition_point(|&md| md < d);
+    let upper = s2d.partition_point(|md| md <= d);
+    let first_eq = s2d.partition_point(|md| md < d).min(upper);
     if first_eq < upper {
         first_eq
     } else {
@@ -472,14 +487,17 @@ pub(crate) fn display_to_source_content_end(s2d: &[usize], d: usize) -> usize {
     }
 }
 
-pub(crate) fn display_to_source_first(s2d: &[usize], d: usize) -> usize {
-    s2d.partition_point(|&md| md < d)
+pub(crate) fn display_to_source_first(s2d: &(impl OffsetAccess + ?Sized), d: usize) -> usize {
+    if let Some(len) = s2d.identity_len() {
+        return d.min(len);
+    }
+    s2d.partition_point(|md| md < d)
         .min(s2d.len().saturating_sub(1))
 }
 
 pub(crate) fn source_span<'a>(
     source: &'a str,
-    s2d: &[usize],
+    s2d: &(impl OffsetAccess + ?Sized),
     rs: usize,
     re: usize,
 ) -> Option<&'a str> {
@@ -623,7 +641,6 @@ fn source_to_display_map_impl(
             &owned
         }
     };
-    crate::document::metrics::note_parser();
     let parsed = Parsed::inline_only(parse_source, sanitized_editor_options());
     map_from_parsed(source, table_soft_breaks, &parsed)
 }

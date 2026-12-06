@@ -7,6 +7,10 @@ use crate::document::write::needs_blank_between;
 
 const COVERED_WRAPPER_ROUNDS: usize = 8;
 
+#[cfg(test)]
+#[path = "tests/normalize_range.rs"]
+mod range_tests;
+
 pub(crate) fn tombstone(doc: &mut Document, id: NodeId) {
     doc.arena.detach(id);
     doc.arena.tombstone(id);
@@ -74,27 +78,9 @@ pub(crate) fn drop_covered_empty_wrappers(
     let mut handled: Vec<NodeId> = Vec::new();
     let mut rounds = 0;
     while rounds < COVERED_WRAPPER_ROUNDS {
-        let Some((lo, hi)) = covered_leaf_range(doc, span, from_start) else {
+        let Some(mut fresh) = empty_wrappers_in_span(doc, span, from_start, &handled) else {
             break;
         };
-        let mut fresh: Vec<NodeId> = Vec::new();
-        let mut seen = 0usize;
-        for id in doc.preorder() {
-            let Some(node) = doc.arena.get(id) else {
-                continue;
-            };
-            if node.kind.is_text_leaf() {
-                seen += 1;
-            } else if is_emptiable_wrapper(node.kind)
-                && node.first_child.is_none()
-                && node.parent.is_some()
-                && seen >= lo
-                && seen <= hi
-                && !handled.contains(&id)
-            {
-                fresh.push(id);
-            }
-        }
         if fresh.is_empty() {
             break;
         }
@@ -112,33 +98,42 @@ fn is_emptiable_wrapper(kind: BlockKind) -> bool {
     matches!(kind, BlockKind::BlockQuote | BlockKind::FootnoteDefinition)
 }
 
-fn covered_leaf_range(
+fn empty_wrappers_in_span(
     doc: &Document,
     span: &[BlockId],
     from_start: bool,
-) -> Option<(usize, usize)> {
+    handled: &[NodeId],
+) -> Option<Vec<NodeId>> {
     let first = *span.first()?;
     let last = *span.last()?;
-    let mut seen = 0usize;
-    let mut lo = None;
-    let mut hi = None;
-    for id in doc.preorder() {
+    if !super::span::in_tree(doc, first) || !super::span::in_tree(doc, last) {
+        return None;
+    }
+    let first = doc.live_id(first)?;
+    let last = doc.live_id(last)?;
+    if !doc.arena.get(first)?.kind.is_text_leaf() || !doc.arena.get(last)?.kind.is_text_leaf() {
+        return None;
+    }
+    // Keep the existing prefix cleanup when deletion starts at offset zero.
+    // Otherwise only nodes between the selected leaves can be covered.
+    let start = if from_start { doc.root } else { first };
+    let mut fresh = Vec::new();
+    for id in doc.preorder_range(start, None) {
+        if id == last {
+            return Some(fresh);
+        }
         let Some(node) = doc.arena.get(id) else {
             continue;
         };
-        if node.kind.is_text_leaf() {
-            if id.index == first {
-                lo = Some(seen);
-            }
-            if id.index == last {
-                hi = Some(seen);
-            }
-            seen += 1;
+        if is_emptiable_wrapper(node.kind)
+            && node.first_child.is_none()
+            && node.parent.is_some()
+            && !handled.contains(&id)
+        {
+            fresh.push(id);
         }
     }
-    let lo = lo?;
-    let hi = hi?;
-    Some((if from_start { 0 } else { lo + 1 }, hi))
+    None
 }
 
 fn drop_covered_wrapper(
@@ -152,9 +147,12 @@ fn drop_covered_wrapper(
         return caret;
     }
     let covered = doc
-        .text_leaves()
-        .into_iter()
-        .all(|leaf| !is_under(doc, leaf, wrapper) || span_set.contains(&leaf));
+        .preorder_range(wrapper, doc.preorder_after(wrapper))
+        .all(|id| {
+            doc.arena
+                .get(id)
+                .is_none_or(|node| !node.kind.is_text_leaf() || span_set.contains(&id.index))
+        });
     if !covered {
         return caret;
     }
@@ -175,11 +173,6 @@ fn wrapper_depth(doc: &Document, id: NodeId) -> usize {
         walk = doc.arena.get(p).and_then(|n| n.parent);
     }
     depth
-}
-
-fn is_under(doc: &Document, block: BlockId, root: NodeId) -> bool {
-    doc.live_id(block)
-        .is_some_and(|id| under_node(doc, id, root))
 }
 
 fn under_node(doc: &Document, mut id: NodeId, root: NodeId) -> bool {
@@ -330,6 +323,8 @@ impl Document {
         if last.is_some_and(|id| is_blank_paragraph(self, id)) {
             return;
         }
+        // Appending the editor's empty filler preserves all loaded text/resource data.
+        let initial_load = self.take_initial_load();
         let before_rev = self.revision();
         let para = self.alloc_leaf(BlockKind::Paragraph);
         self.arena.append_child(root, para);
@@ -344,6 +339,12 @@ impl Document {
                 inserted: vec![para],
             }],
         );
+        if let Some(mut initial) = initial_load {
+            if let Some(counts) = initial.counts.as_mut() {
+                counts.record(para, "");
+            }
+            self.restore_initial_load(initial);
+        }
     }
 
     pub(crate) fn ensure_trailing_blank_at(&mut self, caret: Caret) -> Caret {

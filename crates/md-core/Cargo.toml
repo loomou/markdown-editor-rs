@@ -13,5 +13,4 @@ unicode-segmentation = { workspace = true }
 workspace = true
 
 [features]
-load-metrics = []
 bench-support = []

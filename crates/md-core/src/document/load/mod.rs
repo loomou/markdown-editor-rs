@@ -20,6 +20,20 @@ pub fn load(md: &str, opts: Options) -> Document {
     walk::load_via_tree(md, opts)
 }
 
+pub(super) fn load_owned(mut md: String, opts: Options) -> Document {
+    if md.starts_with('\u{feff}') {
+        drop(md.drain(..'\u{feff}'.len_utf8()));
+    }
+    let source = if md.as_bytes().contains(&b'\r') {
+        let normalized = fold_cr(&md);
+        drop(md);
+        normalized
+    } else {
+        md
+    };
+    walk::load_source(source.into(), opts, true)
+}
+
 pub(crate) fn load_parsed(parsed: &pulldown_cmark::Parsed<'_>, source: String) -> Document {
     walk::document_of(parsed, source)
 }
@@ -42,10 +56,6 @@ pub(crate) fn fold_cr(md: &str) -> String {
     }
     out.push_str(rest);
     out
-}
-
-fn normalize_markdown_source(md: &str) -> String {
-    fold_cr(md.strip_prefix('\u{feff}').unwrap_or(md))
 }
 
 fn intern_push(intern: &mut String, s: &str) -> Range<u32> {
