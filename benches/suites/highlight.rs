@@ -6,7 +6,7 @@ use gpui::BenchAppContext;
 use md_bench::corpus::{Shape, generate, human};
 use md_bench::gpui_support::{FrameCase, empty_media, text_nodes};
 use md_bench::harness::{doc, document_theme, environment};
-use md_content::shaper::{GpuiShaper, ShapeCache, ShapeMedia};
+use md_content::shaper::{GpuiShaper, HighlightLanguage, ShapeCache, ShapeMedia};
 use md_core::block::BlockKind;
 use md_layout::box_tree::{BoxTree, LayoutBoxId};
 
@@ -97,8 +97,19 @@ fn lang_cases() -> Vec<HighlightCase> {
         .collect()
 }
 
+fn prepare_language(name: &str) {
+    if let Some(language) = HighlightLanguage::for_name(name) {
+        // This suite measures parsing/shaping with a ready configuration. Its
+        // cold/hot cases refer to the artifact cache; App benches cover first use.
+        std::thread::spawn(move || language.prepare())
+            .join()
+            .expect("prepare highlight configuration");
+    }
+}
+
 #[gpui::bench(inputs = size_cases(), input_name = "case", group = "content/highlight", sample_size = 10)]
 fn highlight(case: &HighlightCase, cx: &mut BenchAppContext<'_, '_>) {
+    prepare_language(case.lang);
     let fc = &case.inner;
     let (tree, nodes) = text_nodes(&fc.doc, &fc.theme);
     let media = media_with_lang(&tree, &nodes, case.lang);
@@ -158,6 +169,7 @@ fn highlight(case: &HighlightCase, cx: &mut BenchAppContext<'_, '_>) {
 
 #[gpui::bench(inputs = lang_cases(), input_name = "case", group = "content/highlight-lang", sample_size = 10)]
 fn highlight_lang(case: &HighlightCase, cx: &mut BenchAppContext<'_, '_>) {
+    prepare_language(case.lang);
     let fc = &case.inner;
     let (tree, nodes) = text_nodes(&fc.doc, &fc.theme);
     let media = media_with_lang(&tree, &nodes, case.lang);

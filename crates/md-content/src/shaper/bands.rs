@@ -128,6 +128,7 @@ pub(super) fn bands_to_artifact(bands: Vec<ShapeBand>, role: &ResolvedType) -> S
     let rows = bands.len() as u32;
     let max_line_width = band_max_width(&bands);
     ShapeArtifact {
+        pending_highlight: None,
         lines: Vec::new(),
         row_map: Vec::new(),
         line_lens: Vec::new(),

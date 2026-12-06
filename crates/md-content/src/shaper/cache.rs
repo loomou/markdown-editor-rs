@@ -19,6 +19,7 @@ pub(super) struct Key {
     pub(super) width_q: i64,
     pub(super) style_fp: u64,
     pub(super) media_q: u64,
+    pub(super) highlight: Option<(super::HighlightLanguage, bool)>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -311,6 +312,7 @@ mod tests {
             width_q: 0,
             style_fp: 0,
             media_q: 0,
+            highlight: None,
         }
     }
 
@@ -323,6 +325,7 @@ mod tests {
             width_q: 0,
             style_fp: 0,
             media_q: 0,
+            highlight: None,
         }
     }
 

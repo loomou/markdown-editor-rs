@@ -96,3 +96,106 @@ fn scrolling_does_not_unbounded_grow_the_shape_cache(cx: &mut TestAppContext) {
         "idle frames grew the cache: peak={peak} settled={settled}"
     );
 }
+
+#[gpui::test]
+fn background_syntax_colors_repaint_without_moving_layout_and_follow_edits(
+    cx: &mut TestAppContext,
+) {
+    use md_content::shaper::HighlightLanguage;
+    use md_core::document::Command;
+    use md_theme::DocumentTheme;
+    let lang = HighlightLanguage::for_name("rust").unwrap();
+    let (editor, cx) = editor_with_doc(
+        "body\n\n```rust\nfn main() { let n = 42; }\n```\n\ntail\n",
+        cx,
+    );
+    let draw = |cx: &mut VisualTestContext| {
+        cx.draw(
+            point(px(0.0), px(0.0)),
+            size(px(800.0), px(600.0)),
+            |_, _| EditorElement {
+                state: editor.clone(),
+            },
+        )
+        .1
+        .frame
+    };
+    let before = draw(cx);
+    let code = before
+        .texts
+        .iter()
+        .find(|t| t.kind == BlockKind::CodeBlock)
+        .unwrap();
+    let block = code.block;
+    let original = code.art.clone();
+    // Window creation can already run the background executor and repaint.
+    // The shaper test separately fixes readiness to exercise the in-flight race.
+    if original.pending_highlight().is_some() {
+        assert_eq!(original.pending_highlight(), Some(lang));
+        assert!(original.line_colors.is_empty());
+        #[cfg(feature = "bench-support")]
+        assert!(cx.update(|_, app| editor.read(app).probe_pending_visual()));
+    }
+    cx.run_until_parked();
+    // Observe the redraw caused by worker completion, before issuing another draw.
+    cx.update(|_, app| {
+        let v = editor.read(app);
+        let painted = &v.state.last_stable.as_ref().unwrap().snapshot;
+        let code = painted.texts.iter().find(|t| t.block == block).unwrap();
+        assert!(code.art.pending_highlight().is_none());
+        assert!(!code.art.line_colors.is_empty());
+        assert_eq!(before.total_height, painted.total_height);
+        assert_eq!(before.scroll, painted.scroll);
+        assert_eq!(before.caret_device, painted.caret_device);
+        assert_eq!(before.selection_device, painted.selection_device);
+    });
+    let colored = draw(cx);
+    let dark = colored
+        .texts
+        .iter()
+        .find(|t| t.block == block)
+        .unwrap()
+        .art
+        .clone();
+    cx.update(|_, app| editor.update(app, |v, cx| v.set_theme(DocumentTheme::one_light(), cx)));
+    let light_frame = draw(cx);
+    let light = &light_frame
+        .texts
+        .iter()
+        .find(|t| t.block == block)
+        .unwrap()
+        .art;
+    assert_ne!(dark.line_colors, light.line_colors);
+    assert_eq!(dark.height, light.height);
+    cx.update(|_, app| {
+        editor.update(app, |v, _| {
+            v.apply_cmd(Command::SetFenceLang {
+                block,
+                lang: "unknown".into(),
+            });
+        })
+    });
+    let plain = draw(cx);
+    let code = plain.texts.iter().find(|t| t.block == block).unwrap();
+    assert!(code.art.line_colors.is_empty());
+    assert!(code.art.pending_highlight().is_none());
+    cx.update(|_, app| {
+        editor.update(app, |v, _| {
+            v.apply_cmd(Command::SetFenceLang {
+                block,
+                lang: "rs".into(),
+            });
+        })
+    });
+    let restored = draw(cx);
+    assert!(
+        !restored
+            .texts
+            .iter()
+            .find(|t| t.block == block)
+            .unwrap()
+            .art
+            .line_colors
+            .is_empty()
+    );
+}

@@ -38,7 +38,16 @@ impl Element for EditorElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        self.prepaint_impl(bounds, window, cx)
+        #[cfg(feature = "bench-support")]
+        let token = crate::interact_probe::timeline::editor_start(window, self.state.read(cx));
+        let st = self.prepaint_impl(bounds, window, cx);
+        #[cfg(feature = "bench-support")]
+        let st = {
+            let mut st = st;
+            st.probe_frame = token;
+            st
+        };
+        st
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -55,9 +64,26 @@ impl Element for EditorElement {
         #[cfg(feature = "bench-support")]
         let started = std::time::Instant::now();
         #[cfg(feature = "bench-support")]
-        crate::interact_probe::mark_paint_start();
+        let tracked = crate::interact_probe::timeline::activate_paint(st.probe_frame);
+        #[cfg(feature = "bench-support")]
+        if tracked {
+            crate::interact_probe::timeline::paint_well_offsets(
+                st.probe_frame,
+                self.state.read(cx).probe_well_offsets(),
+            );
+            crate::interact_probe::mark_paint_start();
+        }
         self.paint_impl(bounds, st, window, cx);
         #[cfg(feature = "bench-support")]
-        crate::interact_probe::record_paint(started.elapsed().as_secs_f64() * 1000.0);
+        if tracked {
+            let at = std::time::Instant::now();
+            crate::interact_probe::timeline::painted(
+                st.probe_frame,
+                at,
+                st.frame.scroll,
+                st.refresh || self.state.read(cx).highlights.pending_visual(),
+            );
+            crate::interact_probe::record_paint((at - started).as_secs_f64() * 1000.0, at);
+        }
     }
 }

@@ -4,6 +4,20 @@ use md_core::Px;
 use md_theme::{Density, LineBreakMode};
 
 impl Shell {
+    pub fn bench_status_counts(&self) -> (usize, usize, usize, usize) {
+        let counts = self.status_cache.counts;
+        (counts.line, counts.column, counts.words, counts.chars)
+    }
+
+    pub fn bench_set_outline(&mut self, open: bool, cx: &mut Context<'_, Self>) {
+        self.outline_open = open;
+        cx.notify();
+    }
+
+    pub fn bench_outline_state(&self) -> (Option<u32>, usize) {
+        (self.outline_current, self.outline_cache.rows.len())
+    }
+
     pub fn bench_set_reading(&mut self, on: bool, cx: &mut Context<'_, Self>) {
         self.set_reading(on, cx);
     }

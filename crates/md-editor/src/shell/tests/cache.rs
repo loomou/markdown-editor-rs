@@ -16,6 +16,41 @@ fn first_cursor(doc: &Doc) -> Cursor {
 }
 
 #[test]
+fn loaded_counts_seed_status_and_then_fold_the_first_edit() {
+    use md_core::document::{Command, Sel, load_markdown_owned};
+    let mut doc = Doc::new(load_markdown_owned(
+        "€🙂 hello\n\n**world**".into(),
+        editor_options(),
+    ));
+    doc.enable_trailing_blank();
+    let mut cache = StatusCache::default();
+    reset_leaf_visits();
+    assert_eq!(
+        cache.get(&doc, first_cursor(&doc)),
+        status_counts(&doc, first_cursor(&doc))
+    );
+    assert_eq!(
+        leaf_visits(),
+        0,
+        "initial counts should arrive from the loader"
+    );
+    assert_eq!(recounts(), 0);
+
+    let filler = *doc.text_leaves().last().expect("editor filler");
+    let cursor = doc.apply(
+        Sel::collapsed(Cursor {
+            block: filler,
+            offset: 0,
+        }),
+        Command::Insert {
+            text: "added é€".into(),
+        },
+    );
+    assert_eq!(cache.get(&doc, cursor), status_counts(&doc, cursor));
+    assert_eq!(recounts(), 0, "the first edit must fold into loaded counts");
+}
+
+#[test]
 fn status_cache_skips_the_walk_when_identity_revision_and_cursor_hold() {
     let doc = test_doc();
     let cursor = first_cursor(&doc);

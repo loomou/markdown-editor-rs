@@ -9,6 +9,7 @@ mod settings;
 mod settings_state;
 mod shortcuts;
 mod status;
+mod status_lines;
 mod titlebar;
 
 #[cfg(any(test, feature = "bench-support"))]
@@ -203,6 +204,17 @@ impl Shell {
         &self.editor
     }
 
+    pub(crate) fn open_startup_document(
+        &mut self,
+        startup: crate::open_document::StartupDocument,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.editor.update(cx, |editor, cx| {
+            editor.open_startup_document(startup, window, cx);
+        });
+    }
+
     pub fn boot(
         &mut self,
         notice: Option<crate::Error>,
@@ -242,6 +254,16 @@ impl Shell {
             self.set_startup_notice(err, cx);
         }
         window.focus(&self.editor_focus, cx);
+    }
+
+    pub(crate) fn set_startup_disk_state(
+        &mut self,
+        state: crate::platform::fs_atomic::DiskState,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.editor.update(cx, |editor, _| {
+            editor.set_startup_disk_state(state);
+        });
     }
 
     fn theme(&self) -> ShellTheme {
@@ -332,11 +354,16 @@ impl Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         #[cfg(feature = "bench-support")]
-        crate::interact_probe::mark_frame_start();
+        crate::interact_probe::mark_frame_start(window, self.outline_current);
         let t = self.theme();
         let this = cx.entity();
         let editor = self.editor.read(cx);
-        let file_name = doc_file_name(&editor.state.doc);
+        let file_name = editor
+            .startup_path
+            .as_deref()
+            .and_then(|path| path.file_name())
+            .and_then(|name| name.to_str())
+            .or_else(|| doc_file_name(&editor.state.doc));
         let show_outline =
             self.outline_open && window.viewport_size().width >= px(OUTLINE_MIN_VIEWPORT);
         let status = if self.show_settings {

@@ -32,6 +32,9 @@ const READ_RAMP: f64 = 1.5;
 const READ_BASE_LPS: f64 = 4.0;
 const READ_PEAK_LPS: f64 = 32.0;
 const READ_EDGE_TRIES: u8 = 5;
+// Page navigation can need a scroll, a hit test, and a focus/layout correction.
+// Bound the work in one prepaint; exceptional cases retain the next-frame path.
+const NAVIGATION_PASSES: usize = 4;
 
 struct FrameInputs {
     env: BoxLayoutEnvironment,
@@ -98,16 +101,16 @@ impl EditorElement {
         let FrameInputs {
             env,
             scroll,
-            cursor,
-            selection,
-            marked,
+            mut cursor,
+            mut selection,
+            mut marked,
             shape_cache,
             theme,
             search_query,
             search_skip,
         } = self.read_frame_inputs(bounds, cx);
 
-        let cold_once = md_render::cold_trace::enabled();
+        let trace_first_prepaint = md_render::cold_trace::enabled();
         let t_docmaps0 = std::time::Instant::now();
         let media = self.sync_shape_media(cx);
         let t_docmaps = t_docmaps0.elapsed();
@@ -123,68 +126,126 @@ impl EditorElement {
         );
 
         let reading_scroll = self.apply_reading_scroll(scroll, viewport.1, cx);
-        let scroll = reading_scroll.unwrap_or(scroll);
+        let mut scroll = reading_scroll.unwrap_or(scroll);
+        let settle_navigation = {
+            let v = self.state.read(cx);
+            (v.pending_page.is_some()
+                || v.pending_vertical.is_some()
+                || v.vertical_verify.is_some())
+                && v.pending_click.is_none()
+                && !v.dragging
+                && reading_scroll.is_none()
+                && v.search.reveal.is_none()
+                && v.park_caret_top.is_none()
+        };
+        let passes = if settle_navigation {
+            NAVIGATION_PASSES
+        } else {
+            1
+        };
+        let mut total_timings = BuildTimings::default();
+        let mut pass = 0;
+        let (frame, gear) = loop {
+            // This build consumes prior stale geometry. Any changes made below
+            // request either another bounded build or the normal followup frame.
+            if settle_navigation {
+                self.state.update(cx, |v, _| v.stale_paint = false);
+            }
+            #[cfg(feature = "bench-support")]
+            let t_build0 = std::time::Instant::now();
+            let (mut frame, timings) = self.build_frame(
+                FrameBuild {
+                    env,
+                    theme: &theme,
+                    shaper: &shaper,
+                    snap: &snap,
+                    viewport,
+                    scroll,
+                    cursor,
+                    selection,
+                    marked: marked.clone(),
+                    search_query: search_query.clone(),
+                    search_skip,
+                },
+                cx,
+            );
+            #[cfg(feature = "bench-support")]
+            crate::interact_probe::record_build(
+                t_prepaint_start,
+                t_build0,
+                timings.engine,
+                timings.assemble,
+                timings.geometry,
+            );
+            total_timings.engine += timings.engine;
+            total_timings.assemble += timings.assemble;
+            total_timings.geometry += timings.geometry;
+            #[cfg(feature = "hot_path")]
+            {
+                if pass == 0 {
+                    md_layout::hot_path::record_time("docmaps", t_docmaps);
+                    md_layout::hot_path::record_time("font", t_font);
+                }
+                md_layout::hot_path::record_time("engine", timings.engine);
+                md_layout::hot_path::record_time("assemble", timings.assemble);
+                md_layout::hot_path::record_time("geometry", timings.geometry);
+            }
 
-        #[cfg(feature = "bench-support")]
-        let t_build0 = std::time::Instant::now();
-        let (mut frame, timings) = self.build_frame(
-            FrameBuild {
+            self.inject_geometry_fault(&mut frame, cx);
+            #[cfg(feature = "bench-support")]
+            let t_stab0 = std::time::Instant::now();
+            self.stabilise_frame(&mut frame, bounds, scale, env, cx);
+            #[cfg(feature = "bench-support")]
+            let stabilise = t_stab0.elapsed();
+
+            let gear = FrameGear {
                 env,
                 theme: &theme,
                 shaper: &shaper,
                 snap: &snap,
                 viewport,
-                scroll,
+                scale,
                 cursor,
                 selection,
-                marked,
-                search_query,
-                search_skip,
-            },
-            cx,
-        );
-        #[cfg(feature = "bench-support")]
-        crate::interact_probe::record_build(
-            t_prepaint_start,
-            t_build0,
-            timings.engine,
-            timings.assemble,
-            timings.geometry,
-        );
-        shape_cache.end_frame();
+                paint_rev: frame.geometry_revision,
+                caret_ly: frame.caret_logical_y,
+            };
 
-        self.inject_geometry_fault(&mut frame, cx);
-        #[cfg(feature = "bench-support")]
-        let t_stab0 = std::time::Instant::now();
-        self.stabilise_frame(&mut frame, bounds, scale, env, cx);
-        #[cfg(feature = "bench-support")]
-        let stabilise = t_stab0.elapsed();
-
-        let gear = FrameGear {
-            env,
-            theme: &theme,
-            shaper: &shaper,
-            snap: &snap,
-            viewport,
-            scale,
-            cursor,
-            selection,
-            paint_rev: frame.geometry_revision,
-            caret_ly: frame.caret_logical_y,
+            #[cfg(feature = "bench-support")]
+            let t_caret0 = std::time::Instant::now();
+            self.clamp_well_scrolls(&frame, cx);
+            self.follow_caret(&frame, gear, cx);
+            self.park_caret_at_top(&frame, gear, cx);
+            self.reveal_search_match(&frame, gear, cx);
+            self.tick_search_refresh(cx);
+            self.apply_pending_input(&frame, gear, cx);
+            #[cfg(feature = "bench-support")]
+            let caret = t_caret0.elapsed();
+            #[cfg(feature = "bench-support")]
+            crate::interact_probe::record_phases(
+                timings.changes,
+                timings.block_edit,
+                stabilise,
+                caret,
+            );
+            pass += 1;
+            let rebuild = settle_navigation
+                && pass < passes
+                && frame.absent_visible.is_empty()
+                && self.state.read(cx).stale_paint;
+            if !rebuild {
+                break (frame, gear);
+            }
+            let v = self.state.read(cx);
+            scroll = v.state.scroll;
+            cursor = v.state.cursor;
+            selection = v.state.selection;
+            marked = v.state.marked.clone();
+            // Release provisional snapshots before mutating the layout again.
+            drop(frame);
         };
-
-        #[cfg(feature = "bench-support")]
-        let t_caret0 = std::time::Instant::now();
-        self.clamp_well_scrolls(&frame, cx);
-        self.follow_caret(&frame, gear, cx);
-        self.park_caret_at_top(&frame, gear, cx);
-        self.reveal_search_match(&frame, gear, cx);
-        self.tick_search_refresh(cx);
-        self.apply_pending_input(&frame, gear, cx);
-        #[cfg(feature = "bench-support")]
-        let caret = t_caret0.elapsed();
-        #[cfg(feature = "bench-support")]
-        crate::interact_probe::record_phases(timings.changes, timings.block_edit, stabilise, caret);
+        let timings = total_timings;
+        shape_cache.end_frame();
         if let Some(target) = reading_scroll {
             let bottom = (frame.total_height - viewport.1).max(0.0);
             let total = frame.total_height;
@@ -228,7 +289,7 @@ impl EditorElement {
             v.blink.set_live(live);
             live && v.blink.visible()
         });
-        if cold_once {
+        if trace_first_prepaint {
             log_cold_trace(
                 t_prepaint_start,
                 t_docmaps,
@@ -237,10 +298,16 @@ impl EditorElement {
                 &frame,
                 &shaper,
             );
+            if md_render::cold_trace::stop_after_prepaint() {
+                // Returning through the event loop drains the asynchronous log.
+                cx.quit();
+            }
         }
         let (popover, math_popover) = self.plan_popovers(&frame, gear, cx);
 
         self.state.update(cx, |v, cx| {
+            let visible_highlights = frame.texts.iter().filter_map(|t| t.art.pending_highlight());
+            v.schedule_highlights(shaper.pending_highlights(), visible_highlights, cx);
             v.sync_table_chrome(&frame.cells, cx);
             v.sync_media_chrome(&frame.texts, cx);
             let viewfinder = Viewfinder {
@@ -258,10 +325,19 @@ impl EditorElement {
             );
             v.schedule_zoom_raster(frame.viewport, scale, cx);
         });
-        let refresh = self
-            .state
-            .update(cx, |v, _| std::mem::take(&mut v.stale_paint));
+        let refresh = self.state.update(cx, |v, _| {
+            let refresh = std::mem::take(&mut v.stale_paint);
+            #[cfg(feature = "bench-support")]
+            {
+                v.probe_refresh_pending = refresh;
+            }
+            refresh
+        });
+        #[cfg(feature = "hot_path")]
+        md_layout::hot_path::record_time("prepaint", t_prepaint_start.elapsed());
         PrepaintState {
+            #[cfg(feature = "bench-support")]
+            probe_frame: None,
             frame,
             hitbox,
             caret_on,
@@ -427,6 +503,16 @@ impl EditorElement {
             if v.park_caret_top.is_some()
                 && let Some(ly) = engine.spine_caret_y(cursor, shaper, env)
             {
+                // Native font leading can place the first caret above the
+                // heading box. Keep the heading itself past the outline's
+                // follow line when parking it near the viewport top.
+                let ly = if matches!(v.state.doc.kind(cursor.block), Some(BlockKind::Heading(_))) {
+                    engine
+                        .content_top(cursor.block)
+                        .map_or(ly, |top| top.max(ly))
+                } else {
+                    ly
+                };
                 let margin =
                     park_block_top_margin(theme.box_style(BlockKind::Paragraph).margin.top);
                 v.park_caret_top = None;
@@ -513,6 +599,8 @@ impl EditorElement {
                 revs,
             );
             t.geometry = t_geom0.elapsed();
+            #[cfg(feature = "bench-support")]
+            crate::interact_probe::timeline::editor_built(v, cursor, selection);
             #[cfg(test)]
             BUILT_FRAMES.with(|frames| {
                 frames.borrow_mut().push((built.scroll, built.caret_device));
@@ -766,6 +854,18 @@ impl EditorElement {
                 return;
             };
             v.park_caret_top = None;
+            let ly = if matches!(
+                v.state.doc.kind(gear.cursor.block),
+                Some(BlockKind::Heading(_))
+            ) {
+                v.state
+                    .incremental
+                    .as_ref()
+                    .and_then(|engine| engine.content_top(gear.cursor.block))
+                    .map_or(ly, |top| top.max(ly))
+            } else {
+                ly
+            };
             if let Some(s) = park_block_top_scroll(ly, v.state.scroll, vh, total, margin) {
                 v.state.scroll = s;
                 mark_stale(v, cx);
@@ -1407,7 +1507,7 @@ fn log_cold_trace(
     t: BuildTimings,
     frame: &Frame,
     shaper: &GpuiShaper,
-) -> ! {
+) {
     md_render::cold_trace::log(&format!(
         "cold first prepaint {:.1}ms docmaps={:.1}ms font={:.1}ms engine={:.1}ms assemble={:.1}ms geom={:.1}ms texts={} cells={} content_atoms={} shapes={} gpui={:.1}ms",
         started.elapsed().as_secs_f64() * 1000.0,
@@ -1422,7 +1522,6 @@ fn log_cold_trace(
         shaper.stats().total_shape_calls,
         md_render::cold_trace::gpui_ms(),
     ));
-    std::process::exit(0);
 }
 
 fn table_union_rect(

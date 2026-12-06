@@ -1,12 +1,8 @@
 use super::{DocShapeMaps, EditorView, PaintFault};
+use crate::open_document::{OpenedDocument, StartupDocument, read_document};
+use futures::future::BoxFuture;
 use gpui::{AnyWindowHandle, AsyncApp, Context, WeakEntity, Window};
 use md_core::doc::{Cursor, Doc};
-use md_core::document::{editor_options, load_markdown};
-
-struct OpenedDocument {
-    doc: Doc,
-    disk_state: crate::platform::fs_atomic::DiskState,
-}
 
 fn apply_open_result(
     this: WeakEntity<EditorView>,
@@ -19,7 +15,21 @@ fn apply_open_result(
 ) {
     let _ = window_handle.update(cx, |_, window, cx| {
         let _ = this.update(cx, |view, cx| {
-            if view.open_epoch != epoch || view.state.doc.edit_gen() != edit_gen {
+            // A superseded request must not clear a newer startup request's
+            // pending state or announce its first document frame.
+            if view.open_epoch != epoch {
+                return;
+            }
+            let startup_open = view.startup_path.is_some();
+            if view.state.doc.edit_gen() != edit_gen {
+                if startup_open {
+                    view.startup_path = None;
+                    view.state.doc.set_read_only(view.reading);
+                    md_render::cold_trace::mark_startup_document_ready();
+                    view.sync_os_title(window);
+                    crate::app::observe_startup_document_frame(window);
+                    cx.notify();
+                }
                 return;
             }
             match result {
@@ -28,17 +38,37 @@ fn apply_open_result(
                     view.save.source_disk_state = Some(opened.disk_state);
                     view.sync_os_title(window);
                     window.focus(&view.focus, cx);
+                    if startup_open {
+                        md_render::cold_trace::mark_startup_document_ready();
+                        crate::app::observe_startup_document_frame(window);
+                    }
                     cx.notify();
                 }
-                Err(source) => view.set_notice(crate::Error::Read { path, source }, cx),
+                Err(source) => {
+                    if startup_open {
+                        view.startup_path = None;
+                        view.state.doc.set_read_only(view.reading);
+                        view.sync_os_title(window);
+                        md_render::cold_trace::mark_startup_document_ready();
+                    }
+                    view.set_notice(crate::Error::Read { path, source }, cx);
+                    if startup_open {
+                        crate::app::observe_startup_document_frame(window);
+                    }
+                }
             }
         });
     });
 }
 
 impl EditorView {
+    pub(crate) fn set_startup_disk_state(&mut self, state: crate::platform::fs_atomic::DiskState) {
+        self.save.source_disk_state = Some(state);
+    }
+
     pub(crate) fn replace_document(&mut self, mut doc: Doc, cx: &mut Context<'_, Self>) {
         doc.enable_trailing_blank();
+        self.startup_path = None;
         self.discard_recovery_files(cx);
         self.drop_zoom_raster(cx);
         self.media.clear(cx);
@@ -47,6 +77,7 @@ impl EditorView {
         self.reading_step = None;
         self.reading_hold = None;
         self.state.doc = doc;
+        self.highlights = Default::default();
         self.state.cursor = Cursor {
             block: first,
             offset: 0,
@@ -107,7 +138,24 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        self.open_document(path, None, window, cx);
+    }
+
+    fn open_document(
+        &mut self,
+        path: std::path::PathBuf,
+        prepared: Option<BoxFuture<'static, std::io::Result<OpenedDocument>>>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         if !crate::platform::open_markdown::is_markdown_path(&path) {
+            if prepared.is_some() && self.startup_path.take().is_some() {
+                self.open_epoch = self.open_epoch.wrapping_add(1);
+                self.state.doc.set_read_only(self.reading);
+                md_render::cold_trace::mark_startup_document_ready();
+                self.sync_os_title(window);
+                crate::app::observe_startup_document_frame(window);
+            }
             self.set_notice(crate::Error::NotMarkdown { path }, cx);
             return;
         }
@@ -117,24 +165,31 @@ impl EditorView {
         let edit_gen = self.state.doc.edit_gen();
         let window_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
-            let read_path = path.clone();
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let (markdown, disk_state) =
-                        crate::platform::fs_atomic::read_to_string_with_state(&read_path)?;
-                    Ok(OpenedDocument {
-                        doc: Doc::with_path(
-                            load_markdown(&markdown, editor_options()),
-                            Some(read_path),
-                        ),
-                        disk_state,
-                    })
-                })
-                .await;
+            let result = match prepared {
+                Some(result) => result.await,
+                None => {
+                    let read_path = path.clone();
+                    cx.background_executor()
+                        .spawn(async move { read_document(read_path) })
+                        .await
+                }
+            };
             apply_open_result(this, cx, window_handle, path, epoch, edit_gen, result);
         })
         .detach();
+    }
+
+    pub(crate) fn open_startup_document(
+        &mut self,
+        startup: StartupDocument,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let StartupDocument { path, result } = startup;
+        self.startup_path = Some(path.clone());
+        self.state.doc.set_read_only(true);
+        self.sync_os_title(window);
+        self.open_document(path, Some(result), window, cx);
     }
 
     pub(crate) fn prompt_open_markdown(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {

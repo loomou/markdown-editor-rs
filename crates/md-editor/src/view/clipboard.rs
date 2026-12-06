@@ -24,6 +24,8 @@ impl EditorView {
         let Some((anchor, head)) = self.state.selection else {
             return;
         };
+        #[cfg(feature = "bench-support")]
+        let copy_started = std::time::Instant::now();
         let md = self.state.doc.copy_markdown(Sel { anchor, head });
         if md.is_empty() {
             return;
@@ -34,7 +36,12 @@ impl EditorView {
         let write_started = std::time::Instant::now();
         cx.write_to_clipboard(ClipboardItem::new_string(md));
         #[cfg(feature = "bench-support")]
-        crate::interact_probe::record_clip_write(write_started.elapsed());
+        {
+            let write = write_started.elapsed();
+            let copy = copy_started.elapsed();
+            crate::interact_probe::record_clip_write(write);
+            crate::interact_probe::record_copy_body(copy);
+        }
     }
 
     pub(super) fn copy_well_source(&mut self, block: BlockId, cx: &mut Context<'_, Self>) {
@@ -100,7 +107,10 @@ impl EditorView {
         }
         #[cfg(feature = "bench-support")]
         let apply_started = std::time::Instant::now();
-        let intent = if hosts_plain_text_paste(self.paste_host()) {
+        let host = self.paste_host();
+        #[cfg(feature = "bench-support")]
+        crate::interact_probe::record_paste_host(apply_started.elapsed());
+        let intent = if hosts_plain_text_paste(host) {
             PasteIntent::PlainText
         } else {
             PasteIntent::IndependentFragment
@@ -130,17 +140,32 @@ impl EditorView {
         if sel.anchor.block == sel.head.block {
             return self.state.doc.kind(sel.head.block);
         }
-        let leaves = self.state.doc.text_leaves();
-        let a = leaves
-            .iter()
-            .position(|&b| b == sel.anchor.block)
-            .unwrap_or(0);
-        let h = leaves
-            .iter()
-            .position(|&b| b == sel.head.block)
-            .unwrap_or(leaves.len().saturating_sub(1));
-        let first = *leaves.get(a.min(h))?;
-        match self.state.doc.kind(first) {
+        let doc = &self.state.doc;
+        let anchor = doc
+            .kind(sel.anchor.block)
+            .filter(|kind| kind.is_text_leaf());
+        let head = doc.kind(sel.head.block).filter(|kind| kind.is_text_leaf());
+        let first = match (anchor, head) {
+            // Preserve the leaf-list fallback for textless selection endpoints:
+            // a missing anchor selected the first leaf; a missing head the last.
+            (None, _) => doc.kind(doc.first_text_leaf()?),
+            (Some(kind), None) => Some(kind),
+            // Only the kind is needed. Equal kinds need no document-order query,
+            // including selections spanning many blocks in a large document.
+            (Some(a), Some(h)) if a == h => Some(a),
+            (Some(a), Some(h)) => Some(
+                if doc
+                    .document
+                    .cmp_reading_order(sel.anchor.block, sel.head.block)
+                    .is_gt()
+                {
+                    h
+                } else {
+                    a
+                },
+            ),
+        };
+        match first {
             Some(BlockKind::TableCell) => Some(BlockKind::Paragraph),
             other => other,
         }

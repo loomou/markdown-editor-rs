@@ -575,6 +575,166 @@ fn paste_host_reads_through_a_select_all_that_reaches_a_break(cx: &mut TestAppCo
     }
 }
 
+#[gpui::test]
+fn cross_block_paste_uses_the_first_text_kind_in_both_directions(cx: &mut TestAppContext) {
+    use md_core::document::{Command, PasteIntent};
+    let filler = "middle paragraph\n\n".repeat(80);
+    let cases = [
+        (
+            "```\nfirst code\n```\n\nlast paragraph\n".to_owned(),
+            BlockKind::CodeBlock,
+        ),
+        (
+            "first paragraph\n\n```\nlast code\n```\n".to_owned(),
+            BlockKind::Paragraph,
+        ),
+        (
+            "```\nfirst code\n```\n\n```\nlast code\n```\n".to_owned(),
+            BlockKind::CodeBlock,
+        ),
+        (
+            format!("first paragraph\n\n{filler}last paragraph\n"),
+            BlockKind::Paragraph,
+        ),
+        (
+            format!("```\nfirst code\n```\n\n{filler}last paragraph\n"),
+            BlockKind::CodeBlock,
+        ),
+        (
+            "| first | second |\n| --- | --- |\n| third | last |\n".to_owned(),
+            BlockKind::Paragraph,
+        ),
+    ];
+    for (source, expected_kind) in cases {
+        for reverse in [false, true] {
+            let (editor, cx) = editor_with_doc(&source, cx);
+            focus_editor(&editor, cx);
+            let (before, expected, expected_cursor, selection) = cx.update(|_, app| {
+                editor.update(app, |view, _| {
+                    let leaves: Vec<_> = view
+                        .state
+                        .doc
+                        .text_leaves()
+                        .into_iter()
+                        .filter(|&id| {
+                            view.state
+                                .doc
+                                .caret_text(id)
+                                .is_some_and(|text| !text.is_empty())
+                        })
+                        .collect();
+                    let first = Cursor {
+                        block: leaves[0],
+                        offset: 1,
+                    };
+                    let last = Cursor {
+                        block: *leaves.last().unwrap(),
+                        offset: 2,
+                    };
+                    let (anchor, head) = if reverse {
+                        (last, first)
+                    } else {
+                        (first, last)
+                    };
+                    view.place_cursor(anchor, CursorMotion::Move);
+                    view.place_cursor(head, CursorMotion::Extend);
+                    assert_eq!(
+                        view.paste_host(),
+                        Some(expected_kind),
+                        "{source:?}, reverse={reverse}"
+                    );
+                    let before = view.state.doc.document.to_markdown();
+                    let selection = view.editing_sel();
+                    let mut reference = md_core::doc::Doc::new(view.state.doc.document.clone());
+                    reference.enable_trailing_blank();
+                    let intent = if expected_kind == BlockKind::CodeBlock {
+                        PasteIntent::PlainText
+                    } else {
+                        PasteIntent::IndependentFragment
+                    };
+                    let cursor = reference.apply(
+                        selection,
+                        Command::Paste {
+                            text: "**new**\n\né€ 👩‍💻".into(),
+                            intent,
+                        },
+                    );
+                    (before, reference.document.to_markdown(), cursor, selection)
+                })
+            });
+            cx.update(|_, app| {
+                app.write_to_clipboard(gpui::ClipboardItem::new_string("**new**\n\né€ 👩‍💻".into()))
+            });
+            cx.simulate_keystrokes("secondary-v");
+            cx.update(|_, app| {
+                let view = editor.read(app);
+                assert_eq!(
+                    view.state.doc.document.to_markdown(),
+                    expected,
+                    "{source:?}, reverse={reverse}"
+                );
+                assert_eq!(view.state.cursor, expected_cursor);
+                assert!(view.state.selection.is_none());
+            });
+            cx.simulate_keystrokes("secondary-z");
+            cx.update(|_, app| {
+                let view = editor.read(app);
+                assert_eq!(view.state.doc.document.to_markdown(), before);
+                assert_eq!(view.editing_sel(), selection);
+            });
+            cx.simulate_keystrokes("secondary-y");
+            cx.update(|_, app| {
+                let view = editor.read(app);
+                assert_eq!(view.state.doc.document.to_markdown(), expected);
+                assert_eq!(view.state.cursor, expected_cursor);
+            });
+        }
+    }
+}
+
+#[gpui::test]
+fn paste_host_preserves_textless_and_missing_endpoint_fallbacks(cx: &mut TestAppContext) {
+    let (editor, cx) = editor_with_doc("---\n\n```\ncode\n```\n\nparagraph\n\n---\n", cx);
+    cx.update(|_, app| {
+        editor.update(app, |view, _| {
+            let leaves = view.state.doc.text_leaves();
+            let code = leaves
+                .iter()
+                .copied()
+                .find(|&id| view.state.doc.kind(id) == Some(BlockKind::CodeBlock))
+                .unwrap();
+            let paragraph = leaves
+                .iter()
+                .copied()
+                .find(|&id| view.state.doc.caret_text(id) == Some("paragraph"))
+                .unwrap();
+            let whole = view.state.doc.whole_document_sel().unwrap();
+            let cases = [
+                (whole.anchor.block, paragraph, BlockKind::CodeBlock),
+                (paragraph, whole.head.block, BlockKind::Paragraph),
+                (u32::MAX, paragraph, BlockKind::CodeBlock),
+                (paragraph, u32::MAX, BlockKind::Paragraph),
+                (u32::MAX, u32::MAX - 1, BlockKind::CodeBlock),
+                (code, paragraph, BlockKind::CodeBlock),
+                (paragraph, code, BlockKind::CodeBlock),
+            ];
+            for (a, h, expected) in cases {
+                view.state.selection = Some((
+                    Cursor {
+                        block: a,
+                        offset: 0,
+                    },
+                    Cursor {
+                        block: h,
+                        offset: 0,
+                    },
+                ));
+                assert_eq!(view.paste_host(), Some(expected), "anchor={a}, head={h}");
+            }
+        })
+    });
+}
+
 #[test]
 fn plain_text_paste_hosts_cover_the_front_matter() {
     for kind in [

@@ -43,6 +43,26 @@ fn rebuilt(doc: &Doc) -> (HashMap<u32, String>, HashMap<u32, String>) {
 }
 
 #[test]
+fn loaded_resource_maps_match_a_fresh_scan() {
+    let mut doc = Doc::with_path(
+        md_core::document::load_markdown_owned(
+            "---\ntitle: demo\n---\n\n![alt](pic.png)\n\n```Rust\nlet a = 1;\n```\n".into(),
+            editor_options(),
+        ),
+        Some(PathBuf::from("document.md")),
+    );
+    doc.enable_trailing_blank();
+    let mut maps = DocShapeMaps::empty();
+    maps.sync(&doc);
+    assert_eq!(maps.block_image_dest.len(), 1);
+    assert_eq!(maps.block_code_lang.len(), 2);
+    assert!(doc.document.take_loaded_extras().is_none());
+    let (images, languages) = rebuilt(&doc);
+    assert_eq!(*maps.block_image_dest, images);
+    assert_eq!(*maps.block_code_lang, languages);
+}
+
+#[test]
 fn text_edit_leaves_the_extra_maps_identical() {
     let src = "```rust\nlet a = 1;\n```\n\npara with ![alt](https://i/1.png) inline\n\n![solo](https://i/2.png)\n";
     let (mut doc, mut maps) = synced(src);
@@ -553,4 +573,35 @@ fn a_log_another_consumer_took_falls_back_to_a_full_rebuild() {
         maps.block_code_lang.values().any(|l| l == "python"),
         "the rebuild must still pick up the new fence"
     );
+}
+
+#[test]
+fn repeated_destinations_keep_titles_data_sources_and_new_path_resolution() {
+    let source = "[one](./image.png \"first\") [two](./image.png \"second\")\n\n![a](data:image/png;base64,AAAA)\n\n![b](data:image/png;base64,AAAA)\n\n```RuSt title\nlet x = 1;\n```\n";
+    let mut doc = Doc::with_path(
+        load_markdown(source, editor_options()),
+        Some(PathBuf::from("/one/doc.md")),
+    );
+    let mut maps = DocShapeMaps::empty();
+    for path in ["/one/doc.md", "/two/doc.md"] {
+        doc.source_path = Some(PathBuf::from(path));
+        maps.sync(&doc);
+        for (index, link) in doc.document.links.iter().enumerate() {
+            let key = md_content::images::cache_key(&link.dest, doc.source_path.as_deref());
+            assert_eq!(maps.link_dests.get(&(index as u32)), Some(&key));
+            assert_eq!(
+                maps.link_raw.get(&(index as u32)),
+                Some(&(link.dest.clone(), link.title.clone()))
+            );
+            if link.dest.starts_with("data:") {
+                let stored = maps.data_source_links[&key];
+                assert_eq!(doc.document.links[stored as usize].dest, link.dest);
+            }
+        }
+        let (images, languages) = rebuilt(&doc);
+        assert_eq!(*maps.block_image_dest, images);
+        assert_eq!(*maps.block_code_lang, languages);
+    }
+    assert!(maps.link_raw.values().any(|(_, title)| title == "first"));
+    assert!(maps.link_raw.values().any(|(_, title)| title == "second"));
 }

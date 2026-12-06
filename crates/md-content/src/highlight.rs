@@ -3,6 +3,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
+use std::sync::OnceLock;
 use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter};
 
 const MAX_BYTES: usize = 256 * 1024;
@@ -57,9 +58,57 @@ pub struct Span {
 
 thread_local! {
     static HIGHLIGHTER: RefCell<Highlighter> = RefCell::new(Highlighter::new());
-    static CONFIGS: RefCell<HashMap<&'static str, HighlightConfiguration>> =
-        RefCell::new(HashMap::new());
     static CACHE: RefCell<SpanCache> = RefCell::new(SpanCache::new());
+}
+
+const LANGUAGES: [&str; 14] = [
+    "rust",
+    "python",
+    "javascript",
+    "typescript",
+    "tsx",
+    "json",
+    "toml",
+    "bash",
+    "go",
+    "c",
+    "cpp",
+    "html",
+    "css",
+    "yaml",
+];
+
+// Queries are immutable and Send + Sync; parsers and span caches remain thread-local.
+// None is a terminal compilation failure, so a bad query cannot trigger a retry loop.
+static CONFIGS: [OnceLock<Option<HighlightConfiguration>>; LANGUAGES.len()] =
+    [const { OnceLock::new() }; LANGUAGES.len()];
+
+/// A process-wide syntax configuration. Reading its state never waits for compilation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HighlightLanguage(usize);
+
+impl HighlightLanguage {
+    pub fn for_name(name: &str) -> Option<Self> {
+        let name = canonical(name)?;
+        LANGUAGES.iter().position(|&lang| lang == name).map(Self)
+    }
+
+    pub fn is_initialized(self) -> bool {
+        CONFIGS[self.0].get().is_some()
+    }
+
+    /// Compile once (including failures). Call only on a background worker.
+    /// Concurrent windows share the result; only workers may wait for each other.
+    pub fn prepare(self) {
+        CONFIGS[self.0].get_or_init(|| config_for(LANGUAGES[self.0]));
+    }
+
+    pub(crate) fn for_text(name: &str, text: &str) -> Option<Self> {
+        if text.is_empty() || text.len() > MAX_BYTES {
+            return None;
+        }
+        Self::for_name(name)
+    }
 }
 
 struct SpanCache {
@@ -111,18 +160,18 @@ impl SpanCache {
     }
 }
 
-pub fn spans(lang: &str, text: &str) -> Rc<[Span]> {
+pub fn spans(lang: HighlightLanguage, text: &str) -> Rc<[Span]> {
     if text.is_empty() || text.len() > MAX_BYTES {
         return Rc::new([]);
     }
-    let Some(canon) = canonical(lang) else {
+    let Some(Some(cfg)) = CONFIGS[lang.0].get() else {
         return Rc::new([]);
     };
-    let key = (hash_str(canon), hash_str(text));
+    let key = (lang.0 as u64, hash_str(text));
     if let Some(hit) = CACHE.with(|c| c.borrow_mut().get(key)) {
         return hit;
     }
-    let Some(out) = highlight(canon, text) else {
+    let Some(out) = highlight(cfg, text) else {
         return Rc::new([]);
     };
     let shared: Rc<[Span]> = out.into();
@@ -156,20 +205,13 @@ fn hash_str(s: &str) -> u64 {
     h.finish()
 }
 
-fn highlight(canon: &'static str, text: &str) -> Option<Vec<Span>> {
-    CONFIGS.with(|slot| {
-        let mut configs = slot.borrow_mut();
-        if let std::collections::hash_map::Entry::Vacant(e) = configs.entry(canon) {
-            e.insert(config_for(canon)?);
-        }
-        HIGHLIGHTER.with(|hl| {
-            let mut highlighter = hl.borrow_mut();
-            let cfg = configs.get(canon)?;
-            let events = highlighter
-                .highlight(cfg, text.as_bytes(), None, |_| None)
-                .ok()?;
-            Some(events_to_spans(text, events))
-        })
+fn highlight(cfg: &HighlightConfiguration, text: &str) -> Option<Vec<Span>> {
+    HIGHLIGHTER.with(|hl| {
+        let mut highlighter = hl.borrow_mut();
+        let events = highlighter
+            .highlight(cfg, text.as_bytes(), None, |_| None)
+            .ok()?;
+        Some(events_to_spans(text, events))
     })
 }
 
@@ -377,9 +419,57 @@ fn snap_end(text: &str, i: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        CAPTURES, Span, events_to_spans, push_span, role_for, snap_end, snap_start, spans,
+        CAPTURES, HighlightLanguage, Span, events_to_spans, push_span, role_for, snap_end,
+        snap_start,
     };
     use md_theme::SyntaxRole;
+
+    // These tests check syntax roles after preparation, independently of scheduling.
+    fn spans(lang: &str, text: &str) -> std::rc::Rc<[Span]> {
+        let Some(lang) = HighlightLanguage::for_name(lang) else {
+            return std::rc::Rc::new([]);
+        };
+        lang.prepare();
+        super::spans(lang, text)
+    }
+
+    #[test]
+    fn every_supported_query_compiles_and_aliases_share_configuration() {
+        for name in super::LANGUAGES {
+            let lang = HighlightLanguage::for_name(name).unwrap();
+            lang.prepare();
+            assert!(super::CONFIGS[lang.0].get().unwrap().is_some(), "{name}");
+        }
+        assert_eq!(
+            HighlightLanguage::for_name("rs"),
+            HighlightLanguage::for_name("rust")
+        );
+        assert_eq!(
+            HighlightLanguage::for_name("ts"),
+            HighlightLanguage::for_name("typescript")
+        );
+        assert!(HighlightLanguage::for_text("rust", "").is_none());
+        assert!(HighlightLanguage::for_text("rust", &"x".repeat(super::MAX_BYTES + 1)).is_none());
+        assert!(HighlightLanguage::for_text("unknown", "x").is_none());
+    }
+
+    #[test]
+    fn multiple_threads_share_queries_but_keep_their_own_parsers() {
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let lang = HighlightLanguage::for_name("rust").unwrap();
+                    lang.prepare();
+                    let cfg = super::CONFIGS[lang.0].get().unwrap().as_ref().unwrap();
+                    let out = super::spans(lang, "fn f() { let x = 1; }");
+                    assert!(out.iter().any(|s| s.role == SyntaxRole::Keyword));
+                    cfg as *const _ as usize
+                })
+            })
+            .collect();
+        let pointers: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert!(pointers.iter().all(|p| *p == pointers[0]));
+    }
 
     #[test]
     fn rust_highlights_keyword_and_string() {

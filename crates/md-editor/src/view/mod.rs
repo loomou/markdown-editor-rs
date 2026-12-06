@@ -28,6 +28,7 @@ mod drop;
 mod editor;
 mod element;
 mod events;
+mod highlight;
 mod input;
 mod insert_table;
 mod jobs;
@@ -339,6 +340,8 @@ pub(crate) struct EditorElement {
 }
 
 pub(crate) struct PrepaintState {
+    #[cfg(feature = "bench-support")]
+    probe_frame: Option<crate::interact_probe::timeline::FrameToken>,
     frame: Frame,
     hitbox: gpui::Hitbox,
 
@@ -450,6 +453,12 @@ pub struct EditorView {
     park_caret_top: Option<u8>,
 
     stale_paint: bool,
+    highlights: highlight::HighlightJobs,
+
+    // Prepaint transfers stale_paint into PrepaintState::refresh. Keep that
+    // outstanding visual work visible to the probe until a subsequent draw.
+    #[cfg(feature = "bench-support")]
+    probe_refresh_pending: bool,
 
     pub(crate) blink: crate::ui::blink::Blink,
 
@@ -470,6 +479,7 @@ pub struct EditorView {
     well_bar_drag: Option<(BlockId, bool, Px)>,
     pending_open: Option<String>,
     pub(crate) pending_open_path: Option<std::path::PathBuf>,
+    pub(crate) startup_path: Option<std::path::PathBuf>,
     open_epoch: u64,
     ime_stale: bool,
     save: SaveState,
@@ -498,6 +508,34 @@ pub struct EditorView {
     well_copy_hover: Option<BlockId>,
     well_copy_done: Option<BlockId>,
     well_copy_task: Option<gpui::Task<()>>,
+}
+
+#[cfg(feature = "bench-support")]
+impl EditorView {
+    pub(crate) fn probe_well_offsets(&self) -> Vec<(u32, f64, f64)> {
+        let mut offsets = self
+            .well_scroll
+            .iter()
+            .filter(|(_, scroll)| scroll.x != 0.0 || scroll.y != 0.0)
+            .map(|(&id, scroll)| (id, scroll.x, scroll.y))
+            .collect::<Vec<_>>();
+        offsets.sort_unstable_by_key(|&(id, _, _)| id);
+        offsets
+    }
+
+    pub(crate) fn probe_pending_visual(&self) -> bool {
+        self.pending_click.is_some()
+            || self.pending_vertical.is_some()
+            || self.pending_page.is_some()
+            || self.vertical_verify.is_some()
+            || self.follow_caret
+            || self.park_caret_top.is_some()
+            || self.stale_paint
+            || self.highlights.pending_visual()
+            || self.probe_refresh_pending
+            || self.reading_step.is_some()
+            || self.search.reveal.is_some()
+    }
 }
 
 struct DocShapeMaps {

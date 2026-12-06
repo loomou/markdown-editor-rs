@@ -2,6 +2,7 @@ pub const APP_NAME: &str = "Markdown Editor RS";
 
 pub mod app;
 pub mod app_icon;
+mod open_document;
 
 #[cfg(feature = "bench-support")]
 pub mod interact_probe;

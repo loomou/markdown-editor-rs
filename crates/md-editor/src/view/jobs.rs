@@ -14,14 +14,25 @@ pub(crate) fn extend_link_dests(
 ) -> usize {
     let path = doc.source_path.as_deref();
     let links = &doc.document.links;
+    let additional = links.len().saturating_sub(from);
+    link_dests.reserve(additional);
+    link_raw.reserve(additional);
+    // Repeated destinations are common in generated/large documents. This
+    // cache belongs only to this sync and cannot outlive a path change.
+    let mut previous: Option<(&str, u32)> = None;
     for (i, link) in links.iter().enumerate().skip(from) {
         let id = i as u32;
-        let key = images::cache_key(&link.dest, path);
+        let key = previous
+            .filter(|(dest, _)| *dest == link.dest)
+            .and_then(|(_, id)| link_dests.get(&id))
+            .cloned()
+            .unwrap_or_else(|| images::cache_key(&link.dest, path));
         if link.dest.trim().starts_with("data:") && key != link.dest {
             data_source_links.insert(key.clone(), id);
         }
         link_dests.insert(id, key);
         link_raw.insert(id, (link.dest.clone(), link.title.clone()));
+        previous = Some((&link.dest, id));
     }
     links.len()
 }
@@ -29,9 +40,20 @@ pub(crate) fn extend_link_dests(
 pub(crate) fn extra_snapshots(
     doc: &md_core::doc::Doc,
 ) -> (HashMap<u32, String>, HashMap<u32, String>) {
-    let mut block_image_dest = HashMap::new();
-    let mut block_code_lang = HashMap::new();
-    doc.document.for_each_extra(|index, extra| {
+    let extras = doc.document.take_loaded_extras();
+    let (images, languages) = extras.as_ref().map_or((0, 0), |extras| {
+        extras
+            .iter()
+            .fold((0, 0), |(images, languages), (_, extra)| {
+                (
+                    images + usize::from(extra.image_dest().is_some()),
+                    languages + usize::from(has_lang(*extra)),
+                )
+            })
+    });
+    let mut block_image_dest = HashMap::with_capacity(images);
+    let mut block_code_lang = HashMap::with_capacity(languages);
+    let mut visit = |index, extra| {
         insert_extra(
             doc,
             index,
@@ -39,7 +61,14 @@ pub(crate) fn extra_snapshots(
             &mut block_image_dest,
             &mut block_code_lang,
         );
-    });
+    };
+    if let Some(extras) = extras {
+        for (index, extra) in extras {
+            visit(index, extra);
+        }
+    } else {
+        doc.document.for_each_extra(visit);
+    }
     (block_image_dest, block_code_lang)
 }
 

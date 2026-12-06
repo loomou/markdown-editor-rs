@@ -359,6 +359,14 @@ fn media_with_langs(langs: &[(u32, &str)]) -> ShapeMedia {
 
 #[gpui::test]
 fn a_front_matter_body_is_highlighted_like_a_code_block(cx: &mut TestAppContext) {
+    // This test compares colors after background preparation has completed.
+    std::thread::spawn(|| {
+        md_content::shaper::HighlightLanguage::for_name("yaml")
+            .unwrap()
+            .prepare();
+    })
+    .join()
+    .unwrap();
     let cx = cx.add_empty_window();
     cx.update(|window, app| {
         let theme = DocumentTheme::one_dark();

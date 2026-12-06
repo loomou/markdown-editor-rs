@@ -65,6 +65,7 @@ pub struct ShapeArtifact {
     pub(crate) line_lens: Vec<usize>,
     pub(crate) line_starts: Vec<usize>,
     pub line_colors: Vec<Vec<(u32, Hsla)>>,
+    pub(super) pending_highlight: Option<super::HighlightLanguage>,
     pub bands: Vec<ShapeBand>,
     pub rows: u32,
     pub height: Px,
@@ -75,6 +76,10 @@ pub struct ShapeArtifact {
 }
 
 impl ShapeArtifact {
+    pub fn pending_highlight(&self) -> Option<super::HighlightLanguage> {
+        self.pending_highlight
+    }
+
     pub fn plain(
         lines: Vec<WrappedLine>,
         rows: u32,
@@ -95,6 +100,7 @@ impl ShapeArtifact {
             "visual row map must cover every shaped text row"
         );
         ShapeArtifact {
+            pending_highlight: None,
             lines,
             row_map,
             line_lens,

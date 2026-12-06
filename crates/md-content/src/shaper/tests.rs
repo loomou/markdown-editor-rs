@@ -224,6 +224,117 @@ fn shape_media() -> super::ShapeMedia {
 }
 
 #[gpui::test]
+fn syntax_completion_replaces_only_colors_and_keeps_frame_readiness_stable(
+    cx: &mut gpui::TestAppContext,
+) {
+    use super::{GpuiShaper, HighlightLanguage, ShapeCache};
+    use md_core::block::BlockKind;
+    use md_layout::shaper::ShapeIdentity;
+    use std::rc::Rc;
+    let lang = HighlightLanguage::for_name("rust").unwrap();
+    let cx = cx.add_empty_window();
+    cx.update(|window, app| {
+        let cache = ShapeCache::new();
+        let theme = DocumentTheme::one_dark();
+        let make = |name: &str, theme: &DocumentTheme| {
+            let mut media = shape_media();
+            media.block_code_lang = Rc::new([(7, name.into())].into());
+            GpuiShaper::new(window, app, theme, 1.0, cache.clone(), media)
+        };
+        let ident = ShapeIdentity {
+            index: 7,
+            ..Default::default()
+        };
+        let body = "fn main() {\n\tlet x = \"😀\";\n}\n";
+        let cold = make("rust", &theme);
+        cache.begin_frame(cold.env_fingerprint());
+        // Deterministically model a worker completing after this frame took its
+        // readiness snapshot, independent of parallel tests using shared queries.
+        cold.highlight_states.borrow_mut().insert(lang, false);
+        let plain = cold.artifact(body, &[], 600.0, BlockKind::CodeBlock, ident);
+        let para = cold.artifact(
+            "unrelated",
+            &[],
+            600.0,
+            BlockKind::Paragraph,
+            ShapeIdentity::default(),
+        );
+        assert_eq!(plain.pending_highlight(), Some(lang));
+        assert!(plain.line_colors.is_empty());
+        lang.prepare();
+        assert!(Rc::ptr_eq(
+            &plain,
+            &cold.artifact(body, &[], 300.0, BlockKind::CodeBlock, ident)
+        ));
+        assert_eq!(cold.pending_highlights(), vec![lang]);
+        cache.end_frame();
+
+        let warm = make("rs", &theme);
+        cache.begin_frame(warm.env_fingerprint());
+        let colored = warm.artifact(body, &[], 600.0, BlockKind::CodeBlock, ident);
+        assert!(colored.pending_highlight().is_none());
+        assert!(!colored.line_colors.is_empty());
+        assert!(
+            plain.line_colors.is_empty(),
+            "old snapshots must stay immutable"
+        );
+        assert_eq!(
+            (
+                plain.rows,
+                plain.height,
+                plain.first_baseline,
+                plain.max_line_width
+            ),
+            (
+                colored.rows,
+                colored.height,
+                colored.first_baseline,
+                colored.max_line_width
+            )
+        );
+        assert_eq!(plain.row_map, colored.row_map);
+        assert_eq!(plain.line_starts, colored.line_starts);
+        assert_eq!(plain.tab_source, colored.tab_source);
+        assert!(Rc::ptr_eq(
+            &para,
+            &warm.artifact(
+                "unrelated",
+                &[],
+                600.0,
+                BlockKind::Paragraph,
+                ShapeIdentity::default()
+            )
+        ));
+        assert!(warm.pending_highlights().is_empty());
+
+        let unknown = make("unknown", &theme);
+        let uncolored = unknown.artifact(body, &[], 600.0, BlockKind::CodeBlock, ident);
+        assert!(
+            uncolored.line_colors.is_empty(),
+            "changing the language must invalidate colors"
+        );
+        assert!(unknown.pending_highlights().is_empty());
+        let light = make("rust", &DocumentTheme::one_light());
+        cache.begin_frame(light.env_fingerprint());
+        let recolored = light.artifact(body, &[], 600.0, BlockKind::CodeBlock, ident);
+        assert_ne!(colored.line_colors, recolored.line_colors);
+        assert_eq!(colored.height, recolored.height);
+        let edit = light.artifact(
+            "fn changed() {}",
+            &[],
+            600.0,
+            BlockKind::CodeBlock,
+            ShapeIdentity {
+                revision: 1,
+                ..ident
+            },
+        );
+        assert!(!edit.line_colors.is_empty());
+        assert!(!Rc::ptr_eq(&edit, &recolored));
+    });
+}
+
+#[gpui::test]
 fn a_completed_task_item_is_not_struck_through(cx: &mut gpui::TestAppContext) {
     let cx = cx.add_empty_window();
     cx.update(|window, app| {

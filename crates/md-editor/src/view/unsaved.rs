@@ -39,7 +39,13 @@ impl EditorView {
     }
 
     pub(crate) fn sync_os_title(&mut self, window: &mut Window) {
-        let title = window_title(&self.state.doc);
+        let title = self
+            .startup_path
+            .as_deref()
+            .and_then(|path| path.file_name())
+            .and_then(|name| name.to_str())
+            .map(|name| format!("Opening {name}"))
+            .unwrap_or_else(|| window_title(&self.state.doc));
         if self.os_title.as_deref() != Some(title.as_str()) {
             self.os_title = Some(title.clone());
             window.set_window_title(&title);

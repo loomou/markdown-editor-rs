@@ -3471,6 +3471,7 @@ name = "md-editor"
 version = "0.1.5"
 dependencies = [
  "embed-resource",
+ "futures",
  "gpui-fast",
  "gpui-fast-platform",
  "md-content",

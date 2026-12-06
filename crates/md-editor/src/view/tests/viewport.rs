@@ -196,6 +196,99 @@ fn cursor_of(
 }
 
 #[gpui::test]
+fn queued_navigation_paints_the_final_caret_and_selection_on_its_first_draw(
+    cx: &mut TestAppContext,
+) {
+    use crate::view::{CursorMotion, Direction, PendingPage, PendingVertical};
+    let (editor, cx) = editor_with_doc(&wrapped_paragraphs(60), cx);
+    focus_editor(&editor, cx);
+    for page in [false, true] {
+        for dir in [Direction::Prev, Direction::Next] {
+            for motion in [CursorMotion::Move, CursorMotion::Extend] {
+                place_caret(&editor, cx, 30, 200);
+                let _ = draw_settled(cx, &editor);
+                let before = cursor_of(&editor, cx);
+                cx.update(|_, app| {
+                    editor.update(app, |v, _| {
+                        if page {
+                            v.pending_page = Some(PendingPage {
+                                dir,
+                                motion,
+                                anchor: None,
+                            });
+                        } else {
+                            v.pending_vertical = Some(PendingVertical {
+                                dir,
+                                motion,
+                                column: None,
+                            });
+                        }
+                    });
+                });
+                crate::view::prepaint::clear_built_frames();
+                let drawn = cx
+                    .draw(
+                        point(px(0.0), px(0.0)),
+                        size(px(VIEW_W), px(VIEW_H)),
+                        |_, _| EditorElement {
+                            state: editor.clone(),
+                        },
+                    )
+                    .1;
+                let built = crate::view::prepaint::built_frames();
+                assert!(built.len() <= 4, "navigation work must be bounded");
+                assert!(
+                    !drawn.refresh,
+                    "ordinary navigation should settle before painting"
+                );
+                assert!(caret_is_visible(drawn.frame.caret_device));
+                let after = cursor_of(&editor, cx);
+                assert_ne!(before, after);
+                assert_eq!(after > before, dir == Direction::Next);
+                cx.update(|_, app| {
+                    let v = editor.read(app);
+                    assert!(v.pending_page.is_none() && v.pending_vertical.is_none());
+                    assert!(v.vertical_verify.is_none() && !v.follow_caret);
+                    if motion == CursorMotion::Extend {
+                        let (anchor, end) = v.state.selection.expect("extended selection");
+                        assert_eq!((anchor.block, anchor.offset), before);
+                        assert_eq!((end.block, end.offset), after);
+                        assert!(!drawn.frame.selection_device.is_empty());
+                    } else {
+                        assert!(v.state.selection.is_none());
+                        assert!(drawn.frame.selection_device.is_empty());
+                    }
+                });
+                let first = (
+                    drawn.frame.scroll,
+                    drawn.frame.caret_device,
+                    drawn.frame.selection_device.clone(),
+                );
+                drop(drawn);
+                let next = cx
+                    .draw(
+                        point(px(0.0), px(0.0)),
+                        size(px(VIEW_W), px(VIEW_H)),
+                        |_, _| EditorElement {
+                            state: editor.clone(),
+                        },
+                    )
+                    .1;
+                assert_eq!(
+                    first,
+                    (
+                        next.frame.scroll,
+                        next.frame.caret_device,
+                        next.frame.selection_device.clone()
+                    )
+                );
+                assert_eq!(after, cursor_of(&editor, cx));
+            }
+        }
+    }
+}
+
+#[gpui::test]
 fn page_keys_scroll_a_page_and_keep_the_caret_in_view(cx: &mut TestAppContext) {
     let (editor, cx) = editor_with_doc(&tall_mixed_doc(), cx);
     focus_editor(&editor, cx);
@@ -463,4 +556,27 @@ fn select_all_does_not_move_the_viewport(cx: &mut TestAppContext) {
     let (anchor, head) = sel.expect("select-all must leave a selection");
     assert_eq!((anchor.block, anchor.offset), (first, 0));
     assert_eq!((head.block, head.offset), (last, end));
+}
+
+#[cfg(feature = "bench-support")]
+#[gpui::test]
+fn probe_keeps_followup_pending_after_prepaint_transfers_the_stale_flag(cx: &mut TestAppContext) {
+    let (editor, cx) = editor_with_doc(&tall_mixed_doc(), cx);
+    focus_editor(&editor, cx);
+    let _ = draw_settled(cx, &editor);
+    // Inspect in the same foreground update: TestAppContext may otherwise
+    // flush the followup draw automatically before the assertion runs.
+    cx.update(|window, app| {
+        editor.update(app, |view, _| view.stale_paint = true);
+        window.refresh();
+        let _ = window.draw(app);
+        let view = editor.read(app);
+        assert!(!view.stale_paint, "prepaint consumed the original flag");
+        assert!(
+            view.probe_pending_visual(),
+            "the probe must still wait for the queued draw"
+        );
+    });
+    let _ = draw_settled(cx, &editor);
+    assert!(!cx.update(|_, app| editor.read(app).probe_pending_visual()));
 }

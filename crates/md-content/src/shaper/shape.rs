@@ -1,9 +1,9 @@
-use super::GpuiShaper;
 use super::artifact::ShapeArtifact;
 use super::bands::{mermaid_fit, needs_bands};
 use super::cache::Key;
 use super::color::color_runs_by_line;
 use super::resolved::ResolvedType;
+use super::{GpuiShaper, HighlightLanguage};
 use crate::gpui_theme::{ThemeColorExt, font_style, font_weight};
 use gpui::{Hsla, SharedString, StrikethroughStyle, TextRun, UnderlineStyle, WrappedLine, px};
 use md_core::Px;
@@ -76,6 +76,21 @@ impl GpuiShaper {
         } else {
             0
         };
+        let highlight = if matches!(block_kind, BlockKind::CodeBlock | BlockKind::MetadataBlock) {
+            self.block_code_lang
+                .get(&ident.index)
+                .and_then(|name| HighlightLanguage::for_text(name, text))
+                .map(|lang| {
+                    let ready = *self
+                        .highlight_states
+                        .borrow_mut()
+                        .entry(lang)
+                        .or_insert_with(|| lang.is_initialized());
+                    (lang, ready)
+                })
+        } else {
+            None
+        };
         let key = Key {
             ident,
             width_q: if matches!(block_kind, BlockKind::CodeBlock | BlockKind::MetadataBlock) {
@@ -85,6 +100,7 @@ impl GpuiShaper {
             },
             style_fp: role.style_fp,
             media_q,
+            highlight,
         };
         {
             let mut s = self.stats.borrow_mut();
@@ -100,11 +116,20 @@ impl GpuiShaper {
             s.shape_calls += 1;
             s.total_shape_calls += 1;
         }
-        let out = Rc::new(if needs_bands(block_kind, runs) {
+        let mut out = if needs_bands(block_kind, runs) {
             self.shape_bands(text, runs, avail_width, role, block_kind, ident)
         } else {
-            self.shape_uncached(text, runs, avail_width, role, block_kind, ident)
-        });
+            self.shape_uncached(
+                text,
+                runs,
+                avail_width,
+                role,
+                block_kind,
+                highlight.and_then(|(lang, ready)| ready.then_some(lang)),
+            )
+        };
+        out.pending_highlight = highlight.and_then(|(lang, ready)| (!ready).then_some(lang));
+        let out = Rc::new(out);
         self.cache.insert(key, Rc::clone(&out));
         out
     }
@@ -221,12 +246,16 @@ impl GpuiShaper {
         }]
     }
 
-    fn code_line_colors(&self, text: &str, ident: ShapeIdentity) -> Vec<Vec<(u32, Hsla)>> {
-        let lang = self
-            .block_code_lang
-            .get(&ident.index)
-            .map(|s| s.as_str())
-            .unwrap_or("");
+    /// Configurations encountered by this frame, including cached plain artifacts.
+    pub fn pending_highlights(&self) -> Vec<HighlightLanguage> {
+        self.highlight_states
+            .borrow()
+            .iter()
+            .filter_map(|(&lang, &ready)| (!ready).then_some(lang))
+            .collect()
+    }
+
+    fn code_line_colors(&self, text: &str, lang: HighlightLanguage) -> Vec<Vec<(u32, Hsla)>> {
         let spans = crate::highlight::spans(lang, text);
         let covered: usize = spans.iter().map(|s| s.end.saturating_sub(s.start)).sum();
         if spans.is_empty() || covered != text.len() {
@@ -242,7 +271,7 @@ impl GpuiShaper {
         avail_width: Px,
         role: &ResolvedType,
         block_kind: BlockKind,
-        ident: ShapeIdentity,
+        highlight: Option<HighlightLanguage>,
     ) -> ShapeArtifact {
         if text.is_empty() {
             return ShapeArtifact::plain(
@@ -255,8 +284,8 @@ impl GpuiShaper {
         }
 
         let styled = self.text_runs(text, runs, role, block_kind);
-        let line_colors = if matches!(block_kind, BlockKind::CodeBlock | BlockKind::MetadataBlock) {
-            let colors = self.code_line_colors(text, ident);
+        let line_colors = if let Some(lang) = highlight {
+            let colors = self.code_line_colors(text, lang);
             super::tabs::expand_line_colors(text, colors)
         } else {
             Vec::new()

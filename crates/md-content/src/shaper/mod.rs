@@ -25,6 +25,7 @@ mod tabs;
 #[cfg(test)]
 mod tests;
 
+pub use crate::highlight::HighlightLanguage;
 pub use artifact::{ShapeArtifact, ShapeBand, ShapeMedia, ShapePart};
 pub use cache::{CacheStats, ShapeCache, Stats};
 pub use position::band_align_shift;
@@ -51,6 +52,9 @@ pub struct GpuiShaper {
     link_raw: Rc<HashMap<u32, (String, String)>>,
     block_image_dest: Rc<HashMap<u32, String>>,
     block_code_lang: Rc<HashMap<u32, String>>,
+    // Freeze readiness for this frame, including cache hits. A worker completing
+    // mid-frame must never cache plain colors under an initialized key.
+    highlight_states: RefCell<HashMap<HighlightLanguage, bool>>,
     syntax: SyntaxTokens,
     line_break: LineBreakTokens,
     math_gen: u64,

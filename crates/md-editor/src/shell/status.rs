@@ -90,6 +90,14 @@ impl LeafCounts {
     }
 
     fn recount(&mut self, doc: &Doc) {
+        if let Some(loaded) = doc.document.take_loaded_text_counts() {
+            self.words = loaded.words;
+            self.chars = loaded.chars;
+            self.generation = loaded.generation;
+            self.total_words = loaded.total_words;
+            self.total_chars = loaded.total_chars;
+            return;
+        }
         #[cfg(test)]
         {
             RECOUNTS.with(|count| count.set(count.get() + 1));
@@ -187,6 +195,7 @@ pub(super) struct StatusCache {
     cursor: Cursor,
     folded: u64,
     leaves: LeafCounts,
+    lines: super::status_lines::LineIndex,
     pub(super) counts: StatusCounts,
 }
 
@@ -201,6 +210,7 @@ impl Default for StatusCache {
             },
             folded: u64::MAX,
             leaves: LeafCounts::default(),
+            lines: super::status_lines::LineIndex,
             counts: StatusCounts {
                 line: 1,
                 column: 1,
@@ -219,7 +229,10 @@ impl StatusCache {
             return self.counts;
         }
         let (words, chars) = self.totals(doc, identity, revision);
-        let (line, column) = status_line_column(doc, cursor);
+        let (before, column) = caret_prefix_and_column(doc, cursor);
+        let line = 1
+            + self.lines.before(doc, cursor.block)
+            + before.bytes().filter(|byte| *byte == b'\n').count();
         let counts = StatusCounts {
             line,
             column,
@@ -264,6 +277,7 @@ fn caret_prefix_and_column(doc: &Doc, cursor: Cursor) -> (&str, usize) {
     (before, column)
 }
 
+#[cfg(test)]
 pub(super) fn status_line_column(doc: &Doc, cursor: Cursor) -> (usize, usize) {
     let (before, column) = caret_prefix_and_column(doc, cursor);
     let mut line = 1;

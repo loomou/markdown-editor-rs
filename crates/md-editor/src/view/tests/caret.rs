@@ -84,7 +84,7 @@ fn draw_caret_moves_down_for_the_next_text_leaf(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn down_arrow_schedules_the_frame_that_paints_the_new_caret(cx: &mut TestAppContext) {
+fn down_arrow_paints_the_new_caret_without_a_followup_frame(cx: &mut TestAppContext) {
     let (editor, cx) = editor_with_doc("one\n\ntwo", cx);
     focus_editor(&editor, cx);
     let first = cx.draw(
@@ -120,13 +120,11 @@ fn down_arrow_schedules_the_frame_that_paints_the_new_caret(cx: &mut TestAppCont
     );
     let landed = cx.update(|_, app| editor.read(app).state.cursor.block);
     assert_ne!(landed, first_block, "down already moved the live caret");
+    assert!(!landing.1.refresh, "navigation resolved before painting");
+    let landing_y = landing.1.frame.snapshot.caret_logical_y.expect("landing y");
     assert!(
-        landing.1.refresh,
-        "the frame that lands the caret still painted the old one, so paint must ask for another"
-    );
-    assert_eq!(
-        landing.1.frame.snapshot.caret_logical_y.expect("landing y"),
-        first_y
+        landing_y > first_y,
+        "the first paint contains the new caret"
     );
 
     let painted = cx.draw(
@@ -143,6 +141,7 @@ fn down_arrow_schedules_the_frame_that_paints_the_new_caret(cx: &mut TestAppCont
         .caret_logical_y
         .expect("painted caret y");
     assert!(painted_y > first_y);
+    assert_eq!(painted_y, landing_y);
     assert!(!painted.1.refresh);
 }
 

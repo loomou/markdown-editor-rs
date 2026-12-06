@@ -67,6 +67,7 @@ impl GpuiShaper {
             block_image_dest,
             block_code_lang,
             syntax: theme.syntax,
+            highlight_states: RefCell::new(Default::default()),
             line_break: theme.line_break,
             math_gen,
             image_gen,

@@ -47,6 +47,8 @@ impl DocShapeMaps {
             && pending.before_revision <= previous
             && pending.after_revision == revision;
         let text_only = !path_changed && pending.is_text_only();
+        #[cfg(feature = "bench-support")]
+        let trace_start = std::time::Instant::now();
         self.revision = revision;
         if path_changed {
             self.path = doc.source_path.clone();
@@ -62,6 +64,8 @@ impl DocShapeMaps {
             let data_sources = Rc::make_mut(&mut self.data_source_links);
             self.links_len = extend_link_dests(doc, self.links_len, dests, raw, data_sources);
         }
+        #[cfg(feature = "bench-support")]
+        let links_ms = trace_start.elapsed().as_secs_f64() * 1000.0;
 
         if text_only {
             return;
@@ -79,6 +83,14 @@ impl DocShapeMaps {
         let (block_image_dest, block_code_lang) = extra_snapshots(doc);
         self.block_image_dest = Rc::new(block_image_dest);
         self.block_code_lang = Rc::new(block_code_lang);
+        #[cfg(feature = "bench-support")]
+        md_render::cold_trace::log(&format!(
+            "cold docmaps links={links_ms:.3}ms extras={:.3}ms links_n={} images_n={} languages_n={}",
+            trace_start.elapsed().as_secs_f64() * 1000.0 - links_ms,
+            self.links_len,
+            self.block_image_dest.len(),
+            self.block_code_lang.len(),
+        ));
     }
 }
 
@@ -132,6 +144,9 @@ impl EditorView {
             follow_caret: false,
             park_caret_top: None,
             stale_paint: false,
+            highlights: Default::default(),
+            #[cfg(feature = "bench-support")]
+            probe_refresh_pending: false,
             blink: crate::ui::blink::Blink::default(),
             keymap: crate::keymap::Keymap::default(),
             find_bar: None,
@@ -148,6 +163,7 @@ impl EditorView {
             well_bar_drag: None,
             pending_open: None,
             pending_open_path: None,
+            startup_path: None,
             open_epoch: 0,
             ime_stale: false,
             save: super::SaveState {
@@ -194,18 +210,43 @@ impl EditorView {
     }
 
     pub(crate) fn set_theme(&mut self, theme: DocumentTheme, cx: &mut Context<'_, Self>) {
+        #[cfg(feature = "hot_path")]
+        let started = std::time::Instant::now();
         if self.state.theme == theme {
             return;
         }
         let moved = !self.state.theme.layout_metrics_eq(&theme);
+        let mut compatible = self.state.theme;
+        compatible.edge_scale = theme.edge_scale;
+        compatible.line_break = theme.line_break;
+        let can_reuse = compatible.layout_metrics_eq(&theme);
+        let spacing_changed = self.state.theme.edge_scale != theme.edge_scale;
         self.state.theme = theme;
-        if moved {
-            self.state.shape_cache = md_content::shaper::ShapeCache::new();
-            self.state.incremental = None;
-            self.state.incremental_anchor_override = None;
-            self.state.incremental_last_anchor = None;
-        }
         self.state.last_stable = None;
+        if moved {
+            if can_reuse && let Some(engine) = self.state.incremental.as_mut() {
+                // Fold pending edits under the old layout before reusing its tree.
+                let changes = self.state.doc.take_changes();
+                engine.apply_changes(&self.state.doc.document, &changes);
+                if spacing_changed {
+                    engine.retheme(
+                        &self.state.doc.document,
+                        md_render::incremental::Estimator::from_theme(&theme),
+                        theme.layout_theme(),
+                    );
+                    self.state.incremental_anchor_override = None;
+                    self.state.incremental_last_anchor = None;
+                } else {
+                    engine.invalidate_text_layout();
+                }
+            } else {
+                self.state.incremental = None;
+                self.state.incremental_anchor_override = None;
+                self.state.incremental_last_anchor = None;
+            }
+        }
+        #[cfg(feature = "hot_path")]
+        md_layout::hot_path::record_time("set_theme", started.elapsed());
         cx.notify();
     }
 
