@@ -8,6 +8,8 @@
 #      items of the same list as a list boundary instead of turning that list
 #      loose, and it reads a line that is exactly `$$` as a block-level math
 #      fence that blank lines do not end.
+#      Footnote interruption scans validate only the current line to avoid
+#      repeatedly scanning the remaining document for valid UTF-8.
 # Apply on a clean checkout of the a/ side with `git apply` or `patch -p1`.
 # Do not edit by hand.
 # LICENSE is not patched: upstream ships it as a repo-root symlink; the
@@ -30,11 +32,11 @@ index 13c86f0..d91d704 100644
  serde = { version = "1.0", optional = true, features = ["derive"] }
 -pulldown-cmark-escape = { path = "../pulldown-cmark-escape", version = "0.11", optional = true }
 +pulldown-cmark-escape = { version = "0.11", optional = true }
- 
+
  [dev-dependencies]
  lazy_static = "1.4"
 @@ -78,6 +77,16 @@ bincode = "1.3.1"
- 
+
  [features]
  default = ["getopts", "html"]
 +# Read-only access to the parse tree (`Parsed` / `NodeRef`), see src/tree_api.rs.
@@ -51,12 +53,12 @@ index 13c86f0..d91d704 100644
  simd = ["pulldown-cmark-escape?/simd"]
  html = ["pulldown-cmark-escape"]
 diff --git a/src/firstpass.rs b/src/firstpass.rs
-index fc8abed..3d9e225 100644
+index fc8abed..b6537f4 100644
 --- a/src/firstpass.rs
 +++ b/src/firstpass.rs
 @@ -5,8 +5,8 @@ use std::cmp::max;
  use std::ops::Range;
- 
+
  use crate::parse::{
 -    scan_containers, Allocations, FootnoteDef, HeadingAttributes, Item, ItemBody, LinkDef,
 -    LINK_MAX_NESTED_PARENS,
@@ -66,7 +68,7 @@ index fc8abed..3d9e225 100644
  use crate::strings::CowStr;
  use crate::tree::{Tree, TreeIndex};
 @@ -21,7 +21,10 @@ use unicase::UniCase;
- 
+
  /// Runs the first pass, which resolves the block structure of the document,
  /// and returns the resulting tree.
 -pub(crate) fn run_first_pass(text: &str, options: Options) -> (Tree<Item>, Allocations<'_>) {
@@ -103,7 +105,7 @@ index fc8abed..3d9e225 100644
 +    let i = MATH_FENCE_LEN + scan_ch_repeat(&bytes[MATH_FENCE_LEN..], b' ');
 +    scan_eol(&bytes[i..]).map(|_| i)
  }
- 
+
  impl<'a, 'b> FirstPass<'a, 'b> {
 -    fn run(mut self) -> (Tree<Item>, Allocations<'a>) {
 +    fn run(mut self) -> (Tree<Item>, Allocations<'a>, Vec<BlankLine>) {
@@ -136,7 +138,7 @@ index fc8abed..3d9e225 100644
 +            at = end;
 +        }
      }
- 
+
      /// Returns offset after block.
 @@ -209,8 +245,10 @@ impl<'a, 'b> FirstPass<'a, 'b> {
                      _ => unreachable!(),
@@ -152,7 +154,7 @@ index fc8abed..3d9e225 100644
                  });
 @@ -275,7 +313,12 @@ impl<'a, 'b> FirstPass<'a, 'b> {
          let ix = start_ix + line_start.bytes_scanned();
- 
+
          if let Some(n) = scan_blank_line(&bytes[ix..]) {
 -            if let Some(node_ix) = self.tree.peek_up() {
 +            let container = self.tree.peek_up();
@@ -167,7 +169,7 @@ index fc8abed..3d9e225 100644
 @@ -367,6 +410,14 @@ impl<'a, 'b> FirstPass<'a, 'b> {
              return self.parse_fenced_code_block(ix, indent, fence_ch, n);
          }
- 
+
 +        #[cfg(feature = "editor-mode")]
 +        {
 +            if let Some((content, close_ix, end_ix)) = self.scan_fenced_math(ix, indent) {
@@ -188,11 +190,11 @@ index fc8abed..3d9e225 100644
 +        }
          ix
      }
- 
+
 @@ -1411,6 +1465,70 @@ impl<'a, 'b> FirstPass<'a, 'b> {
          }
      }
- 
+
 +    #[cfg(feature = "editor-mode")]
 +    fn scan_fenced_math(
 +        &self,
@@ -278,6 +280,94 @@ index fc8abed..3d9e225 100644
                  }
              }
              // TODO: this is not the best choice for end; maybe get end from last list item.
+@@ -2155,14 +2276,83 @@ fn scan_paragraph_interrupt_no_table(
+                     matches!(tree[*cur].item.body, ItemBody::DefinitionListDefinition(_))
+                 }))
+             && bytes.starts_with(b":")
+-        || (has_footnote
+-            && bytes.starts_with(b"[^")
++        || (has_footnote && starts_footnote_definition(bytes, tree.is_in_table()))
++}
++
++fn starts_footnote_definition(bytes: &[u8], is_in_table: bool) -> bool {
++    let Some(rest) = bytes.strip_prefix(b"[^") else {
++        return false;
++    };
++    // The label's line-break handler always rejects a newline. Validate only
++    // this line, not the remaining document: repeated footnote candidates
++    // would otherwise validate overlapping UTF-8 suffixes quadratically.
++    let end = memchr::memchr2(b'\r', b'\n', rest).unwrap_or(rest.len());
++    let line = std::str::from_utf8(&rest[..end]).unwrap();
++    scan_link_label_rest(line, &|_| None, is_in_table)
++        .map_or(false, |(len, _)| rest.get(len) == Some(&b':'))
++}
++
++#[cfg(test)]
++mod footnote_interrupt_tests {
++    use super::starts_footnote_definition;
++    use crate::linklabel::scan_link_label_rest;
++
++    fn reference(bytes: &[u8], is_in_table: bool) -> bool {
++        bytes.starts_with(b"[^")
+             && scan_link_label_rest(
+                 std::str::from_utf8(&bytes[2..]).unwrap(),
+                 &|_| None,
+-                tree.is_in_table(),
++                is_in_table,
+             )
+-            .map_or(false, |(len, _)| bytes.get(2 + len) == Some(&b':')))
++            .map_or(false, |(len, _)| bytes.get(2 + len) == Some(&b':'))
++    }
++
++    #[test]
++    fn footnote_interrupt_matches_full_suffix_scan() {
++        let labels = [
++            "",
++            "note",
++            "é€😀",
++            "a b",
++            "  a\t b  ",
++            " \t ",
++            "a[b",
++            r"a\]b",
++            r"a\|b",
++            r"a\\|b",
++            "a\nb",
++            "a\rb",
++            "a\r\nb",
++        ];
++        let tails = ["", "text", "\n[^next]: other", "\r\né€😀\n# heading"];
++        for label in labels {
++            for ending in ["]:", "]", "] :", "]\n:", "\n]:", "\r\n]:", "\\"] {
++                for tail in tails {
++                    let text = format!("[^{label}{ending}{tail}");
++                    for is_in_table in [false, true] {
++                        assert_eq!(
++                            starts_footnote_definition(text.as_bytes(), is_in_table),
++                            reference(text.as_bytes(), is_in_table),
++                            "{text:?}, table={is_in_table}"
++                        );
++                    }
++                }
++            }
++        }
++        for text in ["", "[", "[note]: text", "ordinary text"] {
++            assert!(!starts_footnote_definition(text.as_bytes(), false));
++        }
++        for count in [998, 999, 1000, 1001] {
++            for character in ['a', '€', '😀'] {
++                let label: String = std::iter::repeat(character).take(count).collect();
++                let text = format!("[^{label}]: text\nmore text");
++                assert_eq!(
++                    starts_footnote_definition(text.as_bytes(), false),
++                    reference(text.as_bytes(), false)
++                );
++            }
++        }
++    }
+ }
+
+ /// Assumes `text_bytes` is preceded by `<`.
 diff --git a/src/lib.rs b/src/lib.rs
 index 6e17a91..31ed045 100644
 --- a/src/lib.rs
@@ -288,9 +378,9 @@ index 6e17a91..31ed045 100644
  mod tree;
 +#[cfg(feature = "tree")]
 +mod tree_api;
- 
+
  use std::fmt::Display;
- 
+
 @@ -100,6 +102,11 @@ pub use crate::parse::{
      BrokenLink, BrokenLinkCallback, DefaultBrokenLinkCallback, OffsetIter, Parser, RefDefs,
  };
@@ -301,7 +391,7 @@ index 6e17a91..31ed045 100644
 +    ListInfo, ListItemInfo, NodeKind, NodeRef, Parsed,
 +};
  pub use crate::utils::*;
- 
+
  /// Codeblock kind.
 diff --git a/src/parse.rs b/src/parse.rs
 index 317d05b..43651aa 100644
@@ -310,7 +400,7 @@ index 317d05b..43651aa 100644
 @@ -183,6 +183,12 @@ pub struct BrokenLink<'a> {
      pub reference: CowStr<'a>,
  }
- 
+
 +#[derive(Clone, Debug)]
 +pub(crate) struct BlankLine {
 +    pub span: Range<usize>,
@@ -325,7 +415,7 @@ index 317d05b..43651aa 100644
      broken_link_callback: Option<F>,
      html_scan_guard: HtmlScanGuard,
 +    blank_lines: Vec<BlankLine>,
- 
+
      // https://github.com/pulldown-cmark/pulldown-cmark/issues/844
      // Consider this example:
 @@ -268,7 +275,7 @@ impl<'input, F: BrokenLinkCallback<'input>> Parser<'input, F> {
@@ -346,9 +436,9 @@ index 317d05b..43651aa 100644
              link_ref_expansion_limit: text.len().max(100_000),
              code_delims: CodeDelims::new(),
 @@ -2393,6 +2401,102 @@ impl<'a, F: BrokenLinkCallback<'a>> Iterator for Parser<'a, F> {
- 
+
  impl<'a, F: BrokenLinkCallback<'a>> FusedIterator for Parser<'a, F> {}
- 
+
 +/// Whether this body yields `Event::Start` in the event stream (and hence has
 +/// children to descend into). Must stay in sync with the `Event::Start` arm
 +/// set of [`item_to_event`]; the one intentional extra is `TightParagraph`,
@@ -451,7 +541,7 @@ index 317d05b..43651aa 100644
 @@ -2549,6 +2653,19 @@ mod test {
          assert_eq!(expected_offsets, event_offsets);
      }
- 
+
 +    #[test]
 +    fn issue_1142_deflist_offset_is_char_boundary() {
 +        // Title `%`, definition whose text is combining acute U+0301, then a
@@ -475,7 +565,7 @@ index 4200d77..aa141cd 100644
 @@ -165,6 +165,22 @@ impl<T: Default> Tree<T> {
          self.spine.clear();
      }
- 
+
 +    /// Read-only access to the node array. Index 0 is the dummy root
 +    /// (`ItemBody::Root` for markdown trees); real nodes start at 1.
 +    #[cfg(feature = "tree")]
@@ -1119,10 +1209,10 @@ index 0000000..32fa666
 +}
 diff --git a/tests/tree_api.rs b/tests/tree_api.rs
 new file mode 100644
-index 0000000..4287971
+index 0000000..36a48c0
 --- /dev/null
 +++ b/tests/tree_api.rs
-@@ -0,0 +1,489 @@
+@@ -0,0 +1,513 @@
 +//! Consistency of the tree API with the event stream (feature `tree`; see
 +//! the repo docs `tree-api-03-fork-impl.md` §6).
 +//!
@@ -1464,6 +1554,30 @@ index 0000000..4287971
 +    let src = mixed(200);
 +    for (opt_name, opts) in option_sets() {
 +        assert_shapes_match(&src, opts, &format!("mixed-200 / {opt_name}"));
++    }
++}
++
++#[test]
++fn footnotes_interrupt_paragraphs_at_each_line_ending() {
++    for newline in ["\n", "\r", "\r\n"] {
++        let source =
++            format!("intro[^é€]{newline}[^é€]: definition{newline}{newline}# later{newline}");
++        for options in [Options::ENABLE_FOOTNOTES, Options::all()] {
++            assert_shapes_match(&source, options, "footnote paragraph interruption");
++            let parsed = Parsed::new(&source, options);
++            assert_eq!(
++                parsed.footnote_definitions().collect::<Vec<_>>(),
++                vec![("é€", 1)]
++            );
++            let children: Vec<_> = parsed.root().children().collect();
++            assert_eq!(children.len(), 3);
++            assert!(matches!(children[0].kind(), NodeKind::Paragraph));
++            assert!(matches!(
++                children[1].kind(),
++                NodeKind::FootnoteDefinition(_)
++            ));
++            assert!(matches!(children[2].kind(), NodeKind::Heading(_)));
++        }
 +    }
 +}
 +

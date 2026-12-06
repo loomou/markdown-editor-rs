@@ -2276,14 +2276,83 @@ fn scan_paragraph_interrupt_no_table(
                     matches!(tree[*cur].item.body, ItemBody::DefinitionListDefinition(_))
                 }))
             && bytes.starts_with(b":")
-        || (has_footnote
-            && bytes.starts_with(b"[^")
+        || (has_footnote && starts_footnote_definition(bytes, tree.is_in_table()))
+}
+
+fn starts_footnote_definition(bytes: &[u8], is_in_table: bool) -> bool {
+    let Some(rest) = bytes.strip_prefix(b"[^") else {
+        return false;
+    };
+    // The label's line-break handler always rejects a newline. Validate only
+    // this line, not the remaining document: repeated footnote candidates
+    // would otherwise validate overlapping UTF-8 suffixes quadratically.
+    let end = memchr::memchr2(b'\r', b'\n', rest).unwrap_or(rest.len());
+    let line = std::str::from_utf8(&rest[..end]).unwrap();
+    scan_link_label_rest(line, &|_| None, is_in_table)
+        .map_or(false, |(len, _)| rest.get(len) == Some(&b':'))
+}
+
+#[cfg(test)]
+mod footnote_interrupt_tests {
+    use super::starts_footnote_definition;
+    use crate::linklabel::scan_link_label_rest;
+
+    fn reference(bytes: &[u8], is_in_table: bool) -> bool {
+        bytes.starts_with(b"[^")
             && scan_link_label_rest(
                 std::str::from_utf8(&bytes[2..]).unwrap(),
                 &|_| None,
-                tree.is_in_table(),
+                is_in_table,
             )
-            .map_or(false, |(len, _)| bytes.get(2 + len) == Some(&b':')))
+            .map_or(false, |(len, _)| bytes.get(2 + len) == Some(&b':'))
+    }
+
+    #[test]
+    fn footnote_interrupt_matches_full_suffix_scan() {
+        let labels = [
+            "",
+            "note",
+            "é€😀",
+            "a b",
+            "  a\t b  ",
+            " \t ",
+            "a[b",
+            r"a\]b",
+            r"a\|b",
+            r"a\\|b",
+            "a\nb",
+            "a\rb",
+            "a\r\nb",
+        ];
+        let tails = ["", "text", "\n[^next]: other", "\r\né€😀\n# heading"];
+        for label in labels {
+            for ending in ["]:", "]", "] :", "]\n:", "\n]:", "\r\n]:", "\\"] {
+                for tail in tails {
+                    let text = format!("[^{label}{ending}{tail}");
+                    for is_in_table in [false, true] {
+                        assert_eq!(
+                            starts_footnote_definition(text.as_bytes(), is_in_table),
+                            reference(text.as_bytes(), is_in_table),
+                            "{text:?}, table={is_in_table}"
+                        );
+                    }
+                }
+            }
+        }
+        for text in ["", "[", "[note]: text", "ordinary text"] {
+            assert!(!starts_footnote_definition(text.as_bytes(), false));
+        }
+        for count in [998, 999, 1000, 1001] {
+            for character in ['a', '€', '😀'] {
+                let label: String = std::iter::repeat(character).take(count).collect();
+                let text = format!("[^{label}]: text\nmore text");
+                assert_eq!(
+                    starts_footnote_definition(text.as_bytes(), false),
+                    reference(text.as_bytes(), false)
+                );
+            }
+        }
+    }
 }
 
 /// Assumes `text_bytes` is preceded by `<`.

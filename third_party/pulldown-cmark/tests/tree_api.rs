@@ -342,6 +342,30 @@ fn tree_matches_event_stream_mixed() {
     }
 }
 
+#[test]
+fn footnotes_interrupt_paragraphs_at_each_line_ending() {
+    for newline in ["\n", "\r", "\r\n"] {
+        let source =
+            format!("intro[^é€]{newline}[^é€]: definition{newline}{newline}# later{newline}");
+        for options in [Options::ENABLE_FOOTNOTES, Options::all()] {
+            assert_shapes_match(&source, options, "footnote paragraph interruption");
+            let parsed = Parsed::new(&source, options);
+            assert_eq!(
+                parsed.footnote_definitions().collect::<Vec<_>>(),
+                vec![("é€", 1)]
+            );
+            let children: Vec<_> = parsed.root().children().collect();
+            assert_eq!(children.len(), 3);
+            assert!(matches!(children[0].kind(), NodeKind::Paragraph));
+            assert!(matches!(
+                children[1].kind(),
+                NodeKind::FootnoteDefinition(_)
+            ));
+            assert!(matches!(children[2].kind(), NodeKind::Heading(_)));
+        }
+    }
+}
+
 /// Walking the same `Parsed` twice yields the same result — no `take_*`
 /// was missed, and it is the correctness basis for md-test dropping
 /// per-leaf re-parsing.
