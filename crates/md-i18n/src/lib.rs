@@ -30,7 +30,7 @@ mod tests {
                 let text = t_in(lang, *key);
                 assert!(
                     !text.trim().is_empty(),
-                    "{} 在 {} 下是空的",
+                    "{} in {} is empty",
                     key.debug_name(),
                     lang.key()
                 );
@@ -47,7 +47,7 @@ mod tests {
             .collect();
         assert!(
             same.len() * 4 < Key::COUNT,
-            "有 {} / {} 条两种语言一模一样，像是照抄的：{same:?}",
+            "{} / {} entries have identical translations: {same:?}",
             same.len(),
             Key::COUNT
         );
@@ -63,7 +63,7 @@ mod tests {
         for pair in seen.windows(2) {
             assert_ne!(
                 pair[0].0, pair[1].0,
-                "{} 和 {} 是同一句英文",
+                "{} and {} have the same English label",
                 pair[0].1, pair[1].1
             );
         }

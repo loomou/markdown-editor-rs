@@ -233,24 +233,24 @@ mod tests {
             for (name, got, want) in cases {
                 assert!(
                     got.contains(want),
-                    "{name} 在 {} 下丢了参数：`{got}` 里没有 {want}",
+                    "{name} in {} lost its argument: `{got}` does not contain {want}",
                     lang.key()
                 );
                 assert!(
                     !got.contains('{'),
-                    "{name} 在 {} 下漏了个没填的占位符：`{got}`",
+                    "{name} in {} contains an unfilled placeholder: `{got}`",
                     lang.key()
                 );
             }
             let question = save_changes_question_in(lang);
             assert!(
                 !question.contains('{'),
-                "save_changes_question 在 {} 下有个没填的占位符：`{question}`",
+                "save_changes_question in {} contains an unfilled placeholder: `{question}`",
                 lang.key()
             );
             assert!(
                 !question.is_empty(),
-                "save_changes_question 在 {} 下是空的",
+                "save_changes_question in {} is empty",
                 lang.key()
             );
         }
@@ -331,7 +331,10 @@ mod tests {
             ),
         ];
         for (name, zh, en) in pairs {
-            assert_ne!(zh, en, "{name} 中英文一样，像是没翻");
+            assert_ne!(
+                zh, en,
+                "{name} has identical Chinese and English translations"
+            );
         }
     }
 
@@ -342,7 +345,7 @@ mod tests {
             let want = crate::t_in(lang, Key::Save);
             assert!(
                 got.contains(want),
-                "{} 下这一句里没有那条命令的名字（`{want}`）：`{got}`",
+                "{} is missing the command name (`{want}`): `{got}`",
                 lang.key()
             );
             let other = if lang == Lang::ZhCn {
@@ -353,7 +356,7 @@ mod tests {
             let stray = crate::t_in(other, Key::Save);
             assert!(
                 !got.contains(stray),
-                "{} 下这一句混进了另一种语言的名字（`{stray}`）：`{got}`",
+                "{} contains the command name from another language (`{stray}`): `{got}`",
                 lang.key()
             );
         }
@@ -363,8 +366,8 @@ mod tests {
     fn the_font_hint_shows_a_whole_number() {
         for lang in Lang::ALL {
             let s = body_size_hint_in(lang, 15.7);
-            assert!(s.contains("16"), "该收成 16：`{s}`");
-            assert!(!s.contains('.'), "别带小数点：`{s}`");
+            assert!(s.contains("16"), "expected rounding to 16: `{s}`");
+            assert!(!s.contains('.'), "unexpected decimal point: `{s}`");
         }
     }
 
@@ -401,10 +404,13 @@ mod tests {
             let got = about_tagline_in(lang, "0.2.0");
             assert!(
                 got.contains("v0.2.0"),
-                "{} 下版本串没拼进去：`{got}`",
+                "{} is missing the version string: `{got}`",
                 lang.key()
             );
-            assert!(got.ends_with("v0.2.0"), "版本该在句尾：`{got}`");
+            assert!(
+                got.ends_with("v0.2.0"),
+                "expected the version at the end: `{got}`"
+            );
             let other = if lang == Lang::ZhCn {
                 Lang::En
             } else {
@@ -413,7 +419,7 @@ mod tests {
             let stray = crate::t_in(other, Key::SetAboutTagline);
             assert!(
                 !got.contains(stray),
-                "{} 下混进了另一种语言的前缀（`{stray}`）：`{got}`",
+                "{} contains the prefix from another language (`{stray}`): `{got}`",
                 lang.key()
             );
         }

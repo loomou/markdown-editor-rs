@@ -89,6 +89,17 @@ path = "suites/toggles.rs"
 harness = false
 
 [[bench]]
+name = "toggle_probe"
+path = "suites/toggle_probe.rs"
+harness = false
+
+[[bin]]
+name = "startup_probe"
+path = "suites/startup_probe.rs"
+test = false
+bench = false
+
+[[bench]]
 name = "highlight"
 path = "suites/highlight.rs"
 harness = false

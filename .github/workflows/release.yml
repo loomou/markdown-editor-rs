@@ -9,7 +9,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # macOS .app bundle 标识符，可按需修改
+  # Bundle identifier for the macOS app.
   BUNDLE_ID: dev.markdown-editor-rs.app
 
 jobs:
@@ -23,7 +23,7 @@ jobs:
             target: x86_64-pc-windows-msvc
           - os: macos-latest
             target: aarch64-apple-darwin
-          # 在 ARM runner 上交叉编译 Intel 版本
+          # Cross-compile the Intel build on an ARM runner.
           - os: macos-latest
             target: x86_64-apple-darwin
           - os: ubuntu-latest
@@ -68,7 +68,7 @@ jobs:
       - name: Build (Windows)
         if: runner.os == 'Windows'
         env:
-          # 静态链接 CRT，发布包不依赖 VCRUNTIME140.dll
+          # Link the CRT statically so releases do not require VCRUNTIME140.dll.
           RUSTFLAGS: -C target-feature=+crt-static
         run: cargo build --release --locked --target ${{ matrix.target }}
 
@@ -76,7 +76,7 @@ jobs:
         if: runner.os != 'Windows'
         run: cargo build --release --locked --target ${{ matrix.target }}
 
-      # ---------- 打包 ----------
+      # ---------- Packaging ----------
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
