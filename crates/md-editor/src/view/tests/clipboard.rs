@@ -682,6 +682,9 @@ fn cross_block_paste_uses_the_first_text_kind_in_both_directions(cx: &mut TestAp
                 assert_eq!(view.state.doc.document.to_markdown(), before);
                 assert_eq!(view.editing_sel(), selection);
             });
+            #[cfg(target_os = "macos")]
+            cx.simulate_keystrokes("secondary-shift-z");
+            #[cfg(not(target_os = "macos"))]
             cx.simulate_keystrokes("secondary-y");
             cx.update(|_, app| {
                 let view = editor.read(app);
