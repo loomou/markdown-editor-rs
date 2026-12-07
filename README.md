@@ -14,6 +14,27 @@ A native desktop Markdown editor built with Rust and GPUI: you edit the rendered
 
 Standard Markdown content — tables, footnotes, task lists, GitHub-style alerts, YAML front matter, syntax-highlighted code (14 languages), Mermaid diagrams, LaTeX math, and images — is supported in the same document.
 
+## Performance
+
+Measured on Windows 11 with a Ryzen 7 4800U, 16 GB RAM, and a 60 Hz display.
+These results use generated mixed Markdown documents and commit `203488a`,
+built with `--release --features bench-support`. Timings are
+**p50 / p95 (median / 95th percentile)**.
+
+| Document size | Startup (ms) | Character input response (ms) | Scroll frame interval (ms) |
+| --- | --- | --- | --- |
+| 2.09 MiB | 368 / 396 | 13.1 / 20.5 | 16.70 / 18.18 |
+| 10.52 MiB | 513 / 529 | 18.6 / 20.8 | 16.68 / 18.29 |
+| 21.00 MiB | 899 / 930 | 17.9 / 20.9 | 16.69 / 18.20 |
+
+Startup uses a fresh process with the OS file cache left intact. Character input
+response runs from operation dispatch until both dispatch and the target frame's
+`present` call complete, including frame waits. Each document has 12 measured
+starts, 75 character inputs, and three measured scroll runs.
+
+Startup peak private memory was approximately **134 / 350 / 607 MiB** for these
+three document sizes (p95 across three separate memory runs each).
+
 ## Get the app
 
 ### From source (recommended)
