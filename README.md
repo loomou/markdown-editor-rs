@@ -39,7 +39,7 @@ three document sizes (p95 across three separate memory runs each).
 
 ### From source (recommended)
 
-Requires Rust 1.96 or newer:
+Requires Rust 1.98 or newer:
 
 ```sh
 cargo build --release --locked

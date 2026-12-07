@@ -3502,7 +3502,7 @@ dependencies = [
 
 [[package]]
 name = "md-content"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3543,7 +3543,7 @@ dependencies = [
 
 [[package]]
 name = "md-core"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "pulldown-cmark 0.13.4",
  "unicode-segmentation",
@@ -3551,7 +3551,7 @@ dependencies = [
 
 [[package]]
 name = "md-editor"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "base64 0.22.1",
  "embed-resource",
@@ -3577,7 +3577,7 @@ dependencies = [
 
 [[package]]
 name = "md-editor-ui"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "gpui-fast",
  "md-content",
@@ -3594,14 +3594,14 @@ dependencies = [
 
 [[package]]
 name = "md-i18n"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "sys-locale",
 ]
 
 [[package]]
 name = "md-layout"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "md-core",
  "unicode-linebreak",
@@ -3610,7 +3610,7 @@ dependencies = [
 
 [[package]]
 name = "md-render"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "gpui-fast",
  "md-content",
@@ -3621,7 +3621,7 @@ dependencies = [
 
 [[package]]
 name = "md-theme"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "md-core",
  "md-i18n",
